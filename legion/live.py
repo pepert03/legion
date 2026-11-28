@@ -696,7 +696,9 @@ def _copies_under(repo, ch: Channel, tag: str, most: int = MAX_CHUNKS) -> list[d
             seen[e["id"]] = e
         if len(got) < PAGE or not fresh:
             break
-        until = min(e.get("created_at", 0) for e in fresh) - 1
+        # From the oldest second seen, that second included: hundreds of chunks go out in one second, and starting
+        # from the one before skipped those of it a page cut off (a copy of main was read as 612 of its 613).
+        until = min(e.get("created_at", 0) for e in fresh)
     copies: dict[str, dict] = {}
     for e in seen.values():
         data = ch.open(e.get("content"))
@@ -772,7 +774,9 @@ MAIN_SNAPSHOT, SNAPSHOT_CHUNKS = "main-snapshot", 1500  # chunks: 60 MB
 def put_main(repo, timeout: float = 120.0) -> bool:
     """Publish main's latest commit whole, without its history, unless the relays have it already. True if it did."""
     ch = channel(repo)
-    tip = coordgit.rev(repo, coordgit.MAIN)
+    # The main the project's state says, if it's here whole; else the one this clone offers (behind it).
+    said = coordgit.state(repo).main_tip
+    tip = said if said and coordgit.complete(repo, said) else coordgit.rev(repo, coordgit.MAIN)
     if ch is None or not tip or not coordgit.complete(repo, tip):
         return False
     if any(c["commit"] == tip for c in _copies_under(repo, ch, ch.blob(MAIN_SNAPSHOT), SNAPSHOT_CHUNKS)):
@@ -787,27 +791,28 @@ def put_main(repo, timeout: float = 120.0) -> bool:
                             most=SNAPSHOT_CHUNKS))
 
 
-def get_main(repo, tip: str) -> bool:
-    """Main's commit `tip` from the copy the relays hold of it, whole and without its history (put_main): its
-    parents aren't here, and git is told so (a shallow commit). True if it's here whole now."""
+def get_main(repo, tip: str) -> str | None:
+    """Main's commit `tip`, or the latest before it the relays hold, from a copy of it whole and without its
+    history (put_main): its parents aren't here, and git is told so (a shallow commit). The commit it brought, or
+    None. One behind `tip` gives the project's files all the same, and `tip` can come on top of it, as a pack of
+    what it adds."""
     ch = channel(repo)
     if ch is None:
-        return False
-    for found in _copies_under(repo, ch, ch.blob(MAIN_SNAPSHOT), SNAPSHOT_CHUNKS):
-        if found["commit"] != tip:
-            continue
+        return None
+    copies = _copies_under(repo, ch, ch.blob(MAIN_SNAPSHOT), SNAPSHOT_CHUNKS)
+    for found in sorted(copies, key=lambda c: (c["commit"] != tip, -c["at"])):
         p = subprocess.run(["git", "index-pack", "--stdin"], cwd=repo, input=found["pack"], capture_output=True)
-        if p.returncode or not coordgit.complete(repo, tip):
+        if p.returncode or not coordgit.complete(repo, found["commit"]):
             continue
         shallow = coordgit.git_dir(repo) / "shallow"
         try:
             had = shallow.read_text(encoding="utf-8").split()
         except OSError:
             had = []
-        if tip not in had:
-            shallow.write_text("".join(f"{s}\n" for s in had + [tip]), encoding="utf-8")
-        return True
-    return False
+        if found["commit"] not in had:
+            shallow.write_text("".join(f"{s}\n" for s in had + [found["commit"]]), encoding="utf-8")
+        return found["commit"]
+    return None
 
 
 def keep_log(repo) -> bool:

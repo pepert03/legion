@@ -542,9 +542,13 @@ def cmd_join(args):
             raise Fail(str(e))
         tip = coordgit.state(dest).main_tip
         from . import live
-        # The project's files: the copy of main the relays hold, else from a node that has it, as a pack.
-        if tip and (live.get_main(dest, tip) or coordgit.need_commit(dest, tip, wait=30)):
+        # The project's files: the copy of main the relays hold, else from a node that has it, as a pack. A copy a
+        # little behind main gives the files all the same, and main comes on top of it when a node answers.
+        got = live.get_main(dest, tip) if tip else None
+        if tip and (got == tip or coordgit.need_commit(dest, tip, wait=30 if not got else 10)):
             coordgit.run(dest, "checkout", "-q", "-B", "main", tip)
+        elif got:
+            coordgit.run(dest, "checkout", "-q", "-B", "main", got)
         elif tip:
             print("legion: warning: the project's files (its main) haven't come yet: `python -m legion status` in "
                   "the folder brings them when a node that has them answers", file=sys.stderr)

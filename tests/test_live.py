@@ -768,8 +768,7 @@ def test_a_newcomer_takes_mains_latest_commit_whole_without_its_history(relay, t
     tip = g("rev-parse", "HEAD")
     g("update-ref", coordgit.MAIN, tip)
     assert live.put_main(a) and not live.put_main(a)  # once: it's there already
-    assert not live.get_main(b, "f" * 40)  # only the commit asked for
-    assert live.get_main(b, tip) and coordgit.complete(b, tip)
+    assert live.get_main(b, tip) == tip and coordgit.complete(b, tip)
     shown = subprocess.run(["git", "show", f"{tip}:proof.lean"], cwd=b, capture_output=True, text=True)
     assert shown.stdout.startswith("theorem t")
     log = subprocess.run(["git", "log", "--oneline", tip], cwd=b, capture_output=True, text=True)

@@ -418,12 +418,12 @@ def add_events(repo, ident: Identity, events: list[dict], verified: bool = False
         read, checked = _stores(repo)  # read: not from git again either
         read.add({blob: E.compact(ev) for ev, blob in zip(new, blobs)})
         checked.add(set(blobs))
-    if len(new) > 2000:  # a whole log at once (a newcomer's): one pack, not tens of thousands of files of 4 KB
-        run(repo, "repack", "-d", "-q")
     commit = _commit(repo, files, [old] if old else [], f"{len(new)} events from the relays", author_env(ident),
                      writes_sharded(repo, old))
     git(repo, "update-ref", REF, commit, old or ZERO)
     git(repo, "update-ref", PUB + "coord", commit)
+    if len(new) > 2000:  # a whole log at once (a newcomer's): one pack, not tens of thousands of files of 4 KB
+        run(repo, "repack", "-d", "-q")
     return len(new)
 
 
