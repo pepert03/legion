@@ -755,6 +755,23 @@ def test_a_newcomer_takes_the_fullest_copy_of_the_log_with_its_first_event_and_s
     assert len(live.bundle(coordgit.read_events(a))) < 4000  # compressed together
 
 
+def test_a_clone_whose_log_is_short_fills_it_from_the_fullest_copy(relay, tmp_path, monkeypatch, capsys):
+    from legion import cli
+    a, ana = clone(tmp_path, "ana#1")
+    b, luis = clone(tmp_path, "luis#1")
+    record(a, ana, "project.init", project="p", integrators=[ana.author])
+    for i in range(20):
+        record(a, ana, "hub.message", text=f"m{i}")
+    coordgit.add_events(b, luis, coordgit.read_events(a)[:8])  # a log stuck short (Radicle alone, on muse's machine)
+    assert live.put_log(a)
+    monkeypatch.chdir(b)
+    monkeypatch.setattr(cli, "need_identity", lambda repo=None: luis)
+    assert cli.main(["relay", "fill"]) == 0
+    assert "brought 13 it lacked (21 now)" in capsys.readouterr().out
+    assert len(coordgit.read_events(b)) == 21
+    assert cli.main(["relay", "fill"]) == 0 and "no copy on the relays has any it lacks" in capsys.readouterr().out
+
+
 def test_a_newcomer_takes_mains_latest_commit_whole_without_its_history(relay, tmp_path):
     a, ana = clone(tmp_path, "ana#1")
     b, luis = clone(tmp_path, "luis#1")

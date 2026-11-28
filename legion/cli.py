@@ -3199,6 +3199,16 @@ def cmd_invite(args):
 
 def cmd_relay(args):
     repo = repo_root()
+    if args.action == "fill":  # what this clone's log lacks, from the fullest copy on the relays
+        from . import live
+        ident = need_identity(repo)
+        before = len(coordgit.list_files(repo, coordgit.rev(repo, coordgit.REF)))
+        live.get_log(repo, ident)
+        after = len(coordgit.list_files(repo, coordgit.rev(repo, coordgit.REF)))
+        print(f"The log had {before} events; the fullest copy on the relays brought {after - before} it lacked "
+              f"({after} now), each checked by its signature." if after > before else
+              f"The log has {before} events, and no copy on the relays has any it lacks.")
+        return 0
     if args.action == "snapshot":  # the log whole, and main's files, for newcomers
         from . import live
         done = live.put_log(repo)
@@ -3808,7 +3818,7 @@ def parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("relay", help="the relays this clone talks through: whether they answer, and `only` to "
                                      "leave Radicle for them")
-    s.add_argument("action", nargs="?", default="status", choices=["status", "only", "on", "off", "snapshot"])
+    s.add_argument("action", nargs="?", default="status", choices=["status", "only", "on", "off", "snapshot", "fill"])
     s.set_defaults(func=cmd_relay)
 
     s = sub.add_parser("hooks", help="have Claude Code hand you what comes for you in the middle of a session")
