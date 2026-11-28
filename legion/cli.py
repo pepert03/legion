@@ -541,7 +541,9 @@ def cmd_join(args):
         except coordgit.GitError as e:
             raise Fail(str(e))
         tip = coordgit.state(dest).main_tip
-        if tip and coordgit.need_commit(dest, tip, wait=30):  # the project's files, as a pack from the relays
+        from . import live
+        # The project's files: the copy of main the relays hold, else from a node that has it, as a pack.
+        if tip and (live.get_main(dest, tip) or coordgit.need_commit(dest, tip, wait=30)):
             coordgit.run(dest, "checkout", "-q", "-B", "main", tip)
         elif tip:
             print("legion: warning: the project's files (its main) haven't come yet: `python -m legion status` in "
@@ -3193,11 +3195,14 @@ def cmd_invite(args):
 
 def cmd_relay(args):
     repo = repo_root()
-    if args.action == "snapshot":  # the log whole, for newcomers, if no copy on the relays is as full
+    if args.action == "snapshot":  # the log whole, and main's files, for newcomers
         from . import live
         done = live.put_log(repo)
         print("The log is on the relays for newcomers: " + ("this clone's copy, the fullest." if done else
               "a copy as full as this clone's was there already (or no relay took it)."))
+        done = live.put_main(repo)
+        print("Main's files: " + ("its latest commit is on the relays now, without its history." if done else
+                                  "on the relays already (or this clone doesn't have them whole)."))
         return 0
     if args.action == "only":
         transport.relay_only(repo)

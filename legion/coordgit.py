@@ -394,7 +394,7 @@ def _commit(repo, files: dict[str, str], parents: list[str], message: str, env, 
     return git(repo, *args, "-m", message, env=env)
 
 
-def add_events(repo, ident: Identity, events: list[dict]) -> int:
+def add_events(repo, ident: Identity, events: list[dict], verified: bool = False) -> int:
     """Events that didn't come by git (the relays brought them: see live.py), into this clone's log, in one
     commit. How many it didn't have."""
     old = rev(repo, REF)
@@ -414,6 +414,12 @@ def add_events(repo, ident: Identity, events: list[dict]) -> int:
             listed = "".join(p + os.linesep for p in paths)
             blobs = git(repo, "hash-object", "-w", "--stdin-paths", input=listed.encode()).split()
     files.update({E.filename(ev): blob for ev, blob in zip(new, blobs)})
+    if verified:  # their signatures checked already (a newcomer's copy of the log): not again by the state, and
+        read, checked = _stores(repo)  # read: not from git again either
+        read.add({blob: E.compact(ev) for ev, blob in zip(new, blobs)})
+        checked.add(set(blobs))
+    if len(new) > 2000:  # a whole log at once (a newcomer's): one pack, not tens of thousands of files of 4 KB
+        run(repo, "repack", "-d", "-q")
     commit = _commit(repo, files, [old] if old else [], f"{len(new)} events from the relays", author_env(ident),
                      writes_sharded(repo, old))
     git(repo, "update-ref", REF, commit, old or ZERO)

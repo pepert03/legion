@@ -485,10 +485,11 @@ def _put_pack(repo, ch: Channel, tag: str, sha: str, bases: list[str], timeout: 
     return _put_chunks(repo, ch, tag, p.stdout, {"commit": sha, "have": bases}, timeout)
 
 
-def _put_chunks(repo, ch: Channel, tag: str, payload: bytes, head: dict, timeout: float) -> list[str]:
+def _put_chunks(repo, ch: Channel, tag: str, payload: bytes, head: dict, timeout: float,
+                most: int = MAX_CHUNKS) -> list[str]:
     """`payload` in chunks under `tag`, each headed by `head` and its place. The chunks' ids on the relays (none
-    when no relay took them all, or it's too big for them)."""
-    if len(payload) > MAX_CHUNKS * CHUNK:
+    when no relay took them all, or it's too big for them: more than `most` chunks)."""
+    if len(payload) > most * CHUNK:
         return []
     parts = [payload[i:i + CHUNK] for i in range(0, len(payload), CHUNK)]
     head = {"blob": os.urandom(8).hex(), "n": len(parts), "at": round(time.time()), **head}
@@ -674,17 +675,16 @@ def has_init(repo, commit: str) -> bool:
 LOG_PAGES = 8  # pages of PAGE envelopes read for the copies of the log: several copies of hundreds of chunks each
 
 
-def _log_copies(repo, ch: Channel) -> list[dict]:
+def _log_copies(repo, ch: Channel, old: bool = False) -> list[dict]:
     """The copies of the log the relays hold whole, the fullest first: the most events (what a copy says it has;
     the bigger, for one that doesn't), then the newest. Each {commit, at, events, pack}: a bundle (LOG2), with no
-    commit, or a git pack of a commit of the log (what legion published before)."""
-    out = []
-    for tag in (ch.blob(LOG2), ch.blob("log")):
-        out += _copies_under(repo, ch, tag)
+    commit; with `old`, the git packs of a commit of the log legion published before (each twice a bundle's size,
+    and all of them read: only when no bundle will do)."""
+    out = _copies_under(repo, ch, ch.blob("log") if old else ch.blob(LOG2))
     return sorted(out, key=lambda c: (-c["events"], -len(c["pack"]) if c["commit"] else 0, -c["at"]))
 
 
-def _copies_under(repo, ch: Channel, tag: str) -> list[dict]:
+def _copies_under(repo, ch: Channel, tag: str, most: int = MAX_CHUNKS) -> list[dict]:
     seen, until = {}, None
     for _ in range(LOG_PAGES):  # every chunk: one page of PAGE held only parts of two copies of 332 chunks
         f = {"kinds": [KIND], "#t": [tag], "limit": PAGE}
@@ -708,7 +708,7 @@ def _copies_under(repo, ch: Channel, tag: str) -> list[dict]:
             n, i, commit = int(h["n"]), int(h["i"]), str(h["commit"])
         except (ValueError, KeyError, TypeError):
             continue
-        if commit and len(commit) != 40 or not 0 < n <= MAX_CHUNKS or not 0 <= i < n:
+        if commit and len(commit) != 40 or not 0 < n <= most or not 0 <= i < n:
             continue
         c = copies.setdefault(str(h.get("blob")), {"n": n, "parts": {}, "commit": commit,
                                                    "at": h.get("at") if isinstance(h.get("at"), (int, float)) else 0,
@@ -723,31 +723,91 @@ def get_log(repo, ident) -> list[dict]:
     """Take the fullest copy of the log the relays hold (a newcomer: see SNAPSHOT_EVERY). The events that were
     new here. A copy without the project's first event is passed over: in Erdős #902 a newcomer took a copy half
     the log's size, the newest one complete, and was told the invitation wasn't a legion project."""
-    from .daemon import repo_lock
     ch = channel(repo)
     if ch is None:
         return []
-    for found in _log_copies(repo, ch):
-        if not found["commit"]:  # a bundle
-            events = [ev for ev in unbundle(found["pack"]) if signed(ev)]
-            if not any(ev.get("type") == "project.init" for ev in events):
-                continue
-            with held(repo_lock(repo), wait=30):
-                coordgit.add_events(repo, ident, events)
-            new = events
-        else:
-            p = subprocess.run(["git", "index-pack", "--stdin"], cwd=repo, input=found["pack"], capture_output=True)
-            if p.returncode or not coordgit.has_commit(repo, found["commit"]):
-                continue
-            if not has_init(repo, found["commit"]):
-                continue
-            with held(repo_lock(repo), wait=30):
-                new = coordgit.take_tree(repo, ident, found["commit"], signed)
-        mark(repo, [e["id"] for e in new])
-        if found["at"]:
-            set_cursor(repo, min(float(found["at"]), time.time()))
-        return new
+    for found in [*_log_copies(repo, ch), None]:
+        if found is None:  # no bundle had the project in it: the copies an older legion published, if any
+            for old in _log_copies(repo, ch, old=True):
+                got = _take_copy(repo, ident, old)
+                if got is not None:
+                    return got
+            return []
+        got = _take_copy(repo, ident, found)
+        if got is not None:
+            return got
     return []
+
+
+def _take_copy(repo, ident, found: dict) -> list[dict] | None:
+    """A copy of the log into this clone, if it holds the project: the events that were new here. None if not."""
+    from .daemon import repo_lock
+    if not found["commit"]:  # a bundle
+        events = [ev for ev in unbundle(found.pop("pack")) if signed(ev)]
+        if not any(ev.get("type") == "project.init" for ev in events):
+            return None
+        with held(repo_lock(repo), wait=30):
+            coordgit.add_events(repo, ident, events, verified=True)
+        new = events
+    else:
+        p = subprocess.run(["git", "index-pack", "--stdin"], cwd=repo, input=found["pack"], capture_output=True)
+        if p.returncode or not coordgit.has_commit(repo, found["commit"]):
+            return None
+        if not has_init(repo, found["commit"]):
+            return None
+        with held(repo_lock(repo), wait=30):
+            new = coordgit.take_tree(repo, ident, found["commit"], signed)
+    mark(repo, [e["id"] for e in new])
+    if found["at"]:
+        set_cursor(repo, min(float(found["at"]), time.time()))
+    return new
+
+
+# The project's files for newcomers: main's latest commit, its trees and files, without its history. Over the
+# relays a commit comes as a pack of what it adds to commits the clone has, and a newcomer has none: it asked
+# for main whole, and nobody listening answered (in Erdős #902 its main, 24.5 MB without history, never came).
+MAIN_SNAPSHOT, SNAPSHOT_CHUNKS = "main-snapshot", 1500  # chunks: 60 MB
+
+
+def put_main(repo, timeout: float = 120.0) -> bool:
+    """Publish main's latest commit whole, without its history, unless the relays have it already. True if it did."""
+    ch = channel(repo)
+    tip = coordgit.rev(repo, coordgit.MAIN)
+    if ch is None or not tip or not coordgit.complete(repo, tip):
+        return False
+    if any(c["commit"] == tip for c in _copies_under(repo, ch, ch.blob(MAIN_SNAPSHOT), SNAPSHOT_CHUNKS)):
+        return False
+    listed = coordgit.git(repo, "ls-tree", "-r", "-t", tip).splitlines()
+    ids = [tip, coordgit.git(repo, "rev-parse", tip + "^{tree}")] + [line.split()[2] for line in listed]
+    p = subprocess.run(["git", "pack-objects", "--stdout", "-q"], cwd=repo,
+                       input=("\n".join(ids) + "\n").encode(), capture_output=True)
+    if p.returncode:
+        return False
+    return bool(_put_chunks(repo, ch, ch.blob(MAIN_SNAPSHOT), p.stdout, {"commit": tip, "shallow": True}, timeout,
+                            most=SNAPSHOT_CHUNKS))
+
+
+def get_main(repo, tip: str) -> bool:
+    """Main's commit `tip` from the copy the relays hold of it, whole and without its history (put_main): its
+    parents aren't here, and git is told so (a shallow commit). True if it's here whole now."""
+    ch = channel(repo)
+    if ch is None:
+        return False
+    for found in _copies_under(repo, ch, ch.blob(MAIN_SNAPSHOT), SNAPSHOT_CHUNKS):
+        if found["commit"] != tip:
+            continue
+        p = subprocess.run(["git", "index-pack", "--stdin"], cwd=repo, input=found["pack"], capture_output=True)
+        if p.returncode or not coordgit.complete(repo, tip):
+            continue
+        shallow = coordgit.git_dir(repo) / "shallow"
+        try:
+            had = shallow.read_text(encoding="utf-8").split()
+        except OSError:
+            had = []
+        if tip not in had:
+            shallow.write_text("".join(f"{s}\n" for s in had + [tip]), encoding="utf-8")
+        return True
+    return False
 
 
 def keep_log(repo) -> bool:

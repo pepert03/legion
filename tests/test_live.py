@@ -755,6 +755,27 @@ def test_a_newcomer_takes_the_fullest_copy_of_the_log_with_its_first_event_and_s
     assert len(live.bundle(coordgit.read_events(a))) < 4000  # compressed together
 
 
+def test_a_newcomer_takes_mains_latest_commit_whole_without_its_history(relay, tmp_path):
+    a, ana = clone(tmp_path, "ana#1")
+    b, luis = clone(tmp_path, "luis#1")
+    g = lambda *args: subprocess.run(["git", *args], cwd=a, check=True, capture_output=True, text=True).stdout.strip()  # noqa: E731
+    (a / "big.txt").write_text("x" * 100_000)
+    g("add", "big.txt")
+    g("-c", "user.name=a", "-c", "user.email=a@a", "commit", "-q", "-m", "first")
+    (a / "proof.lean").write_text("theorem t : True := trivial\n")
+    g("add", "proof.lean")
+    g("-c", "user.name=a", "-c", "user.email=a@a", "commit", "-q", "-m", "second")
+    tip = g("rev-parse", "HEAD")
+    g("update-ref", coordgit.MAIN, tip)
+    assert live.put_main(a) and not live.put_main(a)  # once: it's there already
+    assert not live.get_main(b, "f" * 40)  # only the commit asked for
+    assert live.get_main(b, tip) and coordgit.complete(b, tip)
+    shown = subprocess.run(["git", "show", f"{tip}:proof.lean"], cwd=b, capture_output=True, text=True)
+    assert shown.stdout.startswith("theorem t")
+    log = subprocess.run(["git", "log", "--oneline", tip], cwd=b, capture_output=True, text=True)
+    assert log.returncode == 0 and len(log.stdout.splitlines()) == 1  # its history isn't here, and git knows
+
+
 def test_relay_says_which_relays_answer_and_only_leaves_radicle(team, capsys, monkeypatch):
     from legion import cli
     b, luis = team("luis")
