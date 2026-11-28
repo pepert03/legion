@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import sys
 import time
 
 from .identity import Identity, verify
@@ -126,6 +127,18 @@ def check(ev: dict) -> str | None:
     if not verify(ev.get("author"), body, ev.get("sig")):
         return "invalid signature"
     return None
+
+
+# Fields whose values repeat across thousands of events: one string each, shared, rather than one per event.
+SHARED = frozenset({"type", "author", "name", "agent", "model", "task", "parent", "patch", "line", "finding",
+                    "status", "outcome", "verdict", "kind", "role", "front", "method", "move", "request"})
+
+
+def compact(ev: dict) -> dict:
+    """The event with its keys, and the values that repeat (SHARED), interned: read from separate files, each had
+    copies of its own, and an event took 2 KB of memory for 700 bytes of JSON; 45,000 of them, a command's 190 MB."""
+    intern = sys.intern
+    return {intern(k): intern(v) if k in SHARED and isinstance(v, str) else v for k, v in ev.items()}
 
 
 def filename(ev: dict) -> str:

@@ -154,6 +154,9 @@ jobs:
           # A runner has another address every run, and nobody connects to it: it doesn't announce one.
           git config legion.tunnel off
           python -m legion status | tail -n 12
+          # The log whole on the relays, for whoever joins by invitation: this clone has all of it, and the only
+          # copies there were those of clones of relays alone, a fifth of the log short.
+          python -m legion relay snapshot || true
 
       - name: Lean
         run: |

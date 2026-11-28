@@ -21,6 +21,7 @@ import atexit
 import base64
 import hashlib
 import json
+import lzma
 import os
 import queue
 import random
@@ -479,10 +480,18 @@ def _put_pack(repo, ch: Channel, tag: str, sha: str, bases: list[str], timeout: 
     revs = sha + "\n" + "".join(f"^{h}\n" for h in bases)
     p = subprocess.run(["git", "pack-objects", "--revs", "--stdout", "-q"], cwd=repo, input=revs.encode(),
                        capture_output=True)
-    if p.returncode or len(p.stdout) > MAX_CHUNKS * CHUNK:
+    if p.returncode:
         return []
-    parts = [p.stdout[i:i + CHUNK] for i in range(0, len(p.stdout), CHUNK)]
-    head = {"blob": os.urandom(8).hex(), "n": len(parts), "commit": sha, "have": bases, "at": round(time.time())}
+    return _put_chunks(repo, ch, tag, p.stdout, {"commit": sha, "have": bases}, timeout)
+
+
+def _put_chunks(repo, ch: Channel, tag: str, payload: bytes, head: dict, timeout: float) -> list[str]:
+    """`payload` in chunks under `tag`, each headed by `head` and its place. The chunks' ids on the relays (none
+    when no relay took them all, or it's too big for them)."""
+    if len(payload) > MAX_CHUNKS * CHUNK:
+        return []
+    parts = [payload[i:i + CHUNK] for i in range(0, len(payload), CHUNK)]
+    head = {"blob": os.urandom(8).hex(), "n": len(parts), "at": round(time.time()), **head}
     key = nsec(repo)
     chunks = [nostr.event(key, KIND, [["t", tag]], ch.seal(json.dumps(dict(head, i=i)).encode() + b"\n" + part))
               for i, part in enumerate(parts)]
@@ -601,11 +610,16 @@ def put_log(repo, timeout: float = 60.0) -> bool:
     head = coordgit.rev(repo, coordgit.REF)
     if ch is None or not head:
         return False
-    tree = coordgit.git(repo, "rev-parse", head + "^{tree}")
-    env = dict(os.environ, GIT_AUTHOR_NAME="legion", GIT_AUTHOR_EMAIL="legion@legion.local",
-               GIT_COMMITTER_NAME="legion", GIT_COMMITTER_EMAIL="legion@legion.local")
-    snap = coordgit.git(repo, "commit-tree", tree, "-m", "the log", env=env)  # no history: only the events
-    ids = _put_pack(repo, ch, ch.blob("log"), snap, [], timeout)
+    files = coordgit.list_files(repo, head)
+    # Only a whole log: a clone missing the project's first event, or with fewer events than a copy already out
+    # there, would hand newcomers less than they can have.
+    if not has_init(repo, head):
+        return False
+    best = max((c["events"] for c in _log_copies(repo, ch)), default=0)
+    if len(files) <= best:  # one as full is out there already
+        return False
+    events = [ev for ev in coordgit.read_blobs(repo, sorted(set(files.values()))).values() if isinstance(ev, dict)]
+    ids = _put_chunks(repo, ch, ch.blob(LOG2), bundle(events), {"commit": "", "events": len(files)}, timeout)
     if not ids:
         return False
     kept = folder(repo) / "log-chunks"
@@ -621,28 +635,127 @@ def put_log(repo, timeout: float = 60.0) -> bool:
     return True
 
 
+# The log for newcomers, as one bundle: every event (its signed JSON, as git stores it), one a line, xz-compressed.
+# The same events as a git pack of their files took 23 MB of the relays' 24 for Erdős #902's 45,000, a pack being
+# every file compressed on its own; together, their names, keys and words repeat, and they take 6.4 MB.
+LOG2 = "log2"
+
+
+def bundle(events: list[dict]) -> bytes:
+    return lzma.compress(b"\n".join(E.encode(ev) for ev in sorted(events, key=lambda e: (e["lamport"], e["id"]))),
+                         preset=6)
+
+
+def unbundle(data: bytes) -> list[dict]:
+    """The events of a bundle; [] if it isn't one. Each still to be checked (signed), as any from a relay."""
+    try:
+        raw = lzma.decompress(data, memlimit=1 << 30)
+    except (lzma.LZMAError, ValueError):
+        return []
+    out = []
+    for line in raw.split(b"\n"):
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(ev, dict):
+            out.append(ev)
+    return out
+
+
+def has_init(repo, commit: str) -> bool:
+    """Whether this copy of the log holds the project's first event (project.init: the lowest lamport clocks)."""
+    files = coordgit.list_files(repo, commit)
+    first = [sha for name, sha in files.items() if name.split("/")[-1].split("-", 1)[0].lstrip("0") in ("", "1")]
+    return any(isinstance(ev, dict) and ev.get("type") == "project.init"
+               for ev in coordgit.read_blobs(repo, first).values())
+
+
+LOG_PAGES = 8  # pages of PAGE envelopes read for the copies of the log: several copies of hundreds of chunks each
+
+
+def _log_copies(repo, ch: Channel) -> list[dict]:
+    """The copies of the log the relays hold whole, the fullest first: the most events (what a copy says it has;
+    the bigger, for one that doesn't), then the newest. Each {commit, at, events, pack}: a bundle (LOG2), with no
+    commit, or a git pack of a commit of the log (what legion published before)."""
+    out = []
+    for tag in (ch.blob(LOG2), ch.blob("log")):
+        out += _copies_under(repo, ch, tag)
+    return sorted(out, key=lambda c: (-c["events"], -len(c["pack"]) if c["commit"] else 0, -c["at"]))
+
+
+def _copies_under(repo, ch: Channel, tag: str) -> list[dict]:
+    seen, until = {}, None
+    for _ in range(LOG_PAGES):  # every chunk: one page of PAGE held only parts of two copies of 332 chunks
+        f = {"kinds": [KIND], "#t": [tag], "limit": PAGE}
+        if until is not None:
+            f["until"] = until
+        got, _ = nostr.query(relays(repo), [f], 20.0, grace=2.5)
+        fresh = [e for e in got if e.get("id") not in seen]
+        for e in fresh:
+            seen[e["id"]] = e
+        if len(got) < PAGE or not fresh:
+            break
+        until = min(e.get("created_at", 0) for e in fresh) - 1
+    copies: dict[str, dict] = {}
+    for e in seen.values():
+        data = ch.open(e.get("content"))
+        if data is None:
+            continue
+        head, _, part = data.partition(b"\n")
+        try:
+            h = json.loads(head)
+            n, i, commit = int(h["n"]), int(h["i"]), str(h["commit"])
+        except (ValueError, KeyError, TypeError):
+            continue
+        if commit and len(commit) != 40 or not 0 < n <= MAX_CHUNKS or not 0 <= i < n:
+            continue
+        c = copies.setdefault(str(h.get("blob")), {"n": n, "parts": {}, "commit": commit,
+                                                   "at": h.get("at") if isinstance(h.get("at"), (int, float)) else 0,
+                                                   "events": h.get("events") if isinstance(h.get("events"), int) else 0})
+        c["parts"][i] = part
+    whole = [c for c in copies.values() if len(c["parts"]) == c["n"]]
+    return [{"commit": c["commit"], "at": c["at"], "events": c["events"],
+             "pack": b"".join(c["parts"][i] for i in range(c["n"]))} for c in whole]
+
+
 def get_log(repo, ident) -> list[dict]:
-    """Take the latest copy of the log the relays hold. The events that were new here."""
+    """Take the fullest copy of the log the relays hold (a newcomer: see SNAPSHOT_EVERY). The events that were
+    new here. A copy without the project's first event is passed over: in Erdős #902 a newcomer took a copy half
+    the log's size, the newest one complete, and was told the invitation wasn't a legion project."""
     from .daemon import repo_lock
     ch = channel(repo)
     if ch is None:
         return []
-    found = _fetch_pack(repo, ch, ch.blob("log"), None)
-    if not found:
-        return []
-    with held(repo_lock(repo), wait=30):
-        new = coordgit.take_tree(repo, ident, found["commit"], signed)
-    mark(repo, [e["id"] for e in new])
-    if found["at"]:
-        set_cursor(repo, min(float(found["at"]), time.time()))
-    return new
+    for found in _log_copies(repo, ch):
+        if not found["commit"]:  # a bundle
+            events = [ev for ev in unbundle(found["pack"]) if signed(ev)]
+            if not any(ev.get("type") == "project.init" for ev in events):
+                continue
+            with held(repo_lock(repo), wait=30):
+                coordgit.add_events(repo, ident, events)
+            new = events
+        else:
+            p = subprocess.run(["git", "index-pack", "--stdin"], cwd=repo, input=found["pack"], capture_output=True)
+            if p.returncode or not coordgit.has_commit(repo, found["commit"]):
+                continue
+            if not has_init(repo, found["commit"]):
+                continue
+            with held(repo_lock(repo), wait=30):
+                new = coordgit.take_tree(repo, ident, found["commit"], signed)
+        mark(repo, [e["id"] for e in new])
+        if found["at"]:
+            set_cursor(repo, min(float(found["at"]), time.time()))
+        return new
+    return []
 
 
 def keep_log(repo) -> bool:
-    """For a process that stays, in a project of relays alone (with Radicle, a newcomer takes the log from it):
-    publish the log when nobody has for SNAPSHOT_EVERY. True if it did."""
+    """For a process that stays: publish the log for newcomers, at most every SNAPSHOT_EVERY, if no copy out there
+    is as full (put_log). Any clone, Radicle's too: newcomers come by invitation, through the relays, and in Erdős
+    #902 the only copies were those of clones of relays alone, a fifth of the log short. True if it did."""
     ch = channel(repo)
-    if ch is None or not coordgit.is_relay(repo):
+    if ch is None:
         return False
     mine = folder(repo) / "log-at"
     try:
@@ -650,10 +763,7 @@ def keep_log(repo) -> bool:
             return False
     except (OSError, ValueError):
         pass
-    newest, _ = nostr.query(relays(repo), [{"kinds": [KIND], "#t": [ch.blob("log")], "limit": 1}], 6.0)
-    if any(time.time() - e.get("created_at", 0) < SNAPSHOT_EVERY for e in newest):
-        mine.write_text(str(time.time()), encoding="utf-8")  # someone else just did
-        return False
+    mine.write_text(str(time.time()), encoding="utf-8")  # looked: not again before SNAPSHOT_EVERY, whatever it finds
     return put_log(repo)
 
 

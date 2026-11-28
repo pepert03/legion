@@ -1717,7 +1717,7 @@ def cmd_policy(args):
                                 ("refute_check", args.refute_check), ("max_shared", args.max_shared),
                                 ("competitive_tries", args.competitive_tries), ("rounds", args.rounds),
                                 ("round_after", args.round_after), ("fresh_view", args.fresh_view),
-                                ("digest", args.digest))
+                                ("digest", args.digest), ("log", args.log))
               if v is not None}
     if change:
         c.require_integrator()
@@ -3193,6 +3193,12 @@ def cmd_invite(args):
 
 def cmd_relay(args):
     repo = repo_root()
+    if args.action == "snapshot":  # the log whole, for newcomers, if no copy on the relays is as full
+        from . import live
+        done = live.put_log(repo)
+        print("The log is on the relays for newcomers: " + ("this clone's copy, the fullest." if done else
+              "a copy as full as this clone's was there already (or no relay took it)."))
+        return 0
     if args.action == "only":
         transport.relay_only(repo)
         print("This clone uses the relays alone from now on: its events and the commits they name go through "
@@ -3793,7 +3799,7 @@ def parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("relay", help="the relays this clone talks through: whether they answer, and `only` to "
                                      "leave Radicle for them")
-    s.add_argument("action", nargs="?", default="status", choices=["status", "only", "on", "off"])
+    s.add_argument("action", nargs="?", default="status", choices=["status", "only", "on", "off", "snapshot"])
     s.set_defaults(func=cmd_relay)
 
     s = sub.add_parser("hooks", help="have Claude Code hand you what comes for you in the middle of a session")
@@ -4006,6 +4012,9 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--fresh-view", choices=S.FRESH_VIEWS, help=FRESH_VIEW_HELP)
     s.add_argument("--digest", choices=S.DIGEST_VIEWS, help="how much of the digest context shows: full, or short "
                                                              "(its start, and where to read the rest)")
+    s.add_argument("--log", choices=S.LOG_LAYOUTS,
+                   help="how the log's files are laid out: sharded writes ~100 times less git data per event. Once "
+                        "your agents' legion is updated: an older one can't write a sharded log")
     s.add_argument("--reads", help="the command that lists the files an acceptance command reads, e.g. "
                                    "'python check.py --reads' (verifications then survive changes elsewhere)")
     s.add_argument("--json", action="store_true")

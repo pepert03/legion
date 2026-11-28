@@ -100,16 +100,60 @@ def list_files(repo, commit: str | None) -> dict[str, str]:
     key = (str(repo), commit)
     files = _files.get(key)
     if files is None:
-        files = {}
+        files, sharded = {}, False
         for line in git(repo, "ls-tree", "-r", commit).splitlines():
             meta, path = line.split("\t", 1)
             if path.startswith("events/"):
-                files[path[len("events/"):]] = meta.split()[2]
+                name = path[len("events/"):]
+                if "/" in name:  # sharded (see S.LOG_LAYOUTS): an event is known by its file's name alone
+                    sharded, name = True, name.rsplit("/", 1)[1]
+                files[name] = meta.split()[2]
+        _sharded[(str(repo), commit)] = sharded
         if len(commit) in (40, 64) and all(ch in "0123456789abcdef" for ch in commit):  # not a name, which moves
             if len(_files) >= 3:
                 _files.pop(next(iter(_files)))
             _files[key] = files
     return dict(files)
+
+
+_sharded: dict[tuple[str, str], bool] = {}
+LAYOUT_FILE = "legion-log-layout"  # the project's layout (its policy's "log"), as this clone's state last said
+
+
+def note_layout(repo, layout: str) -> None:
+    """Keep the project's layout of the log where the commits of the log (writes_sharded) read it."""
+    try:
+        path = common_dir(repo) / LAYOUT_FILE
+        if not path.is_file() or path.read_text(encoding="utf-8").strip() != layout:
+            path.write_text(layout, encoding="utf-8")
+    except (OSError, GitError):
+        pass
+
+
+def is_sharded(repo, commit: str | None) -> bool:
+    """Whether this commit of the log has its files in folders (see S.LOG_LAYOUTS)."""
+    if not commit:
+        return False
+    if (str(repo), commit) not in _sharded:
+        _files.pop((str(repo), commit), None)
+        list_files(repo, commit)
+    return _sharded.get((str(repo), commit), False)
+
+
+def shard(name: str) -> str:
+    """The folder of an event's file: the first two characters of its id."""
+    _, _, rest = name.partition("-")
+    return (rest[:2] or "00").lower()
+
+
+def writes_sharded(repo, *commits: str | None) -> bool:
+    """Whether this clone's next commit of the log is sharded: the project said so (its policy, as the last state
+    built here had it), or one it builds on already is. A sharded log is never made flat again."""
+    try:
+        said = (common_dir(repo) / LAYOUT_FILE).read_text(encoding="utf-8").strip()
+    except (OSError, GitError):
+        said = ""
+    return said == "sharded" or any(is_sharded(repo, c) for c in commits)
 
 
 def read_blobs(repo, blobs: list[str]) -> dict[str, dict | None]:
@@ -123,7 +167,8 @@ def read_blobs(repo, blobs: list[str]) -> dict[str, dict | None]:
         sha, _, size = data[pos:nl].decode().split()
         size = int(size)
         try:
-            out[sha] = json.loads(data[nl + 1:nl + 1 + size])
+            ev = json.loads(data[nl + 1:nl + 1 + size])
+            out[sha] = E.compact(ev) if isinstance(ev, dict) else ev
         except ValueError:
             out[sha] = None  # a corrupt file is ignored; the rest of the log still counts
         pos = nl + 1 + size + 1
@@ -301,6 +346,7 @@ def _state(repo, ref: str, extra: list[dict]):
         kept = (stamp, head, blobs, last, pickle.dumps(built, protocol=pickle.HIGHEST_PROTOCOL))
         _keep(repo, key, kept)
     st = pickle.loads(kept[4])
+    note_layout(repo, st.policy.get("log", "flat"))
     if extra:
         extra = sorted(extra, key=S.event_key)
         if S.event_key(extra[0]) > kept[3]:
@@ -320,15 +366,27 @@ def _extended(repo, st, pairs: list[tuple[str, dict]]):
     return st
 
 
-def _commit(repo, files: dict[str, str], parents: list[str], message: str, env) -> str:
-    lines = "".join(f"100644 blob {sha}\t{name}\n" for name, sha in sorted(files.items()))
+def _mktree(repo, text: str, batch: bool = False) -> str:
+    args = ["mktree", *(["--batch"] if batch else [])]
     try:
-        events_tree = git(repo, "mktree", input=lines.encode())
+        return git(repo, *args, input=text.encode())
     except GitError:
         # An event file of the log whose object this clone lost (an interrupted fetch, a disk): the tree as it
         # was, with its hole. Refused, one lost object stopped every event coming from the relays, and every one
         # the agent recorded (in a muse clone: "mktree: ... 00017371-6c6c694fcf19a1cf.json").
-        events_tree = git(repo, "mktree", "--missing", input=lines.encode())
+        return git(repo, *args, "--missing", input=text.encode())
+
+
+def _commit(repo, files: dict[str, str], parents: list[str], message: str, env, sharded: bool = False) -> str:
+    if sharded:  # one folder per shard, all made in one git call, then the folder of folders
+        by: dict[str, list[str]] = {}
+        for name, sha in sorted(files.items()):
+            by.setdefault(shard(name), []).append(f"100644 blob {sha}\t{name}\n")
+        dirs = sorted(by)
+        made = _mktree(repo, "\n".join("".join(by[d]) for d in dirs) + "\n", batch=True).split()
+        events_tree = _mktree(repo, "".join(f"040000 tree {sha}\t{d}\n" for d, sha in zip(dirs, made)))
+    else:
+        events_tree = _mktree(repo, "".join(f"100644 blob {sha}\t{name}\n" for name, sha in sorted(files.items())))
     root = git(repo, "mktree", input=f"040000 tree {events_tree}\tevents\n".encode())
     args = ["commit-tree", root]
     for p in parents:
@@ -356,7 +414,8 @@ def add_events(repo, ident: Identity, events: list[dict]) -> int:
             listed = "".join(p + os.linesep for p in paths)
             blobs = git(repo, "hash-object", "-w", "--stdin-paths", input=listed.encode()).split()
     files.update({E.filename(ev): blob for ev, blob in zip(new, blobs)})
-    commit = _commit(repo, files, [old] if old else [], f"{len(new)} events from the relays", author_env(ident))
+    commit = _commit(repo, files, [old] if old else [], f"{len(new)} events from the relays", author_env(ident),
+                     writes_sharded(repo, old))
     git(repo, "update-ref", REF, commit, old or ZERO)
     git(repo, "update-ref", PUB + "coord", commit)
     return len(new)
@@ -389,7 +448,7 @@ def take_tree(repo, ident: Identity, commit: str, ok) -> list[dict]:
             if isinstance(events.get(blob), dict) and ok(events[blob]) and E.filename(events[blob]) == name}
     if good:
         new = _commit(repo, {**mine, **good}, [old] if old else [], f"{len(good)} events from a copy of the log",
-                      author_env(ident))
+                      author_env(ident), writes_sharded(repo, old, commit))
         git(repo, "update-ref", REF, new, old or ZERO)
         git(repo, "update-ref", PUB + "coord", new)
     return [events[blob] for blob in good.values()]
@@ -400,7 +459,8 @@ def append(repo, ident: Identity, ev: dict) -> None:
     old = rev(repo, REF)
     files = list_files(repo, old)
     files[E.filename(ev)] = blob
-    new = _commit(repo, files, [old] if old else [], f"{ev['type']} {ev.get('task', '')}".strip(), author_env(ident))
+    new = _commit(repo, files, [old] if old else [], f"{ev['type']} {ev.get('task', '')}".strip(), author_env(ident),
+                  writes_sharded(repo, old))
     # The three refs in one git call (OWN: this node's own latest event, what makes a publish worth its time).
     git(repo, "update-ref", "--stdin",
         input=f"update {REF} {new} {old or ZERO}\nupdate {PUB}coord {new}\nupdate {OWN} {new}\n".encode())
@@ -574,25 +634,47 @@ def sync_peers(repo, ident: Identity) -> list[str]:
     return failed
 
 
-def event_trees(repo, commits: list[str]) -> dict[str, dict[str, str]]:
-    """{commit: {event file: blob}} for several commits, reading all their trees in one git call."""
-    if not commits:
-        return {}
-    data = run(repo, "cat-file", "--batch", input="".join(f"{c}:events\n" for c in commits).encode()).stdout
-    out, pos = {}, 0
-    for c in commits:
+def _trees(repo, names: list[str]) -> list[list[tuple[bytes, str, str]] | None]:
+    """The entries (mode, name, id) of these trees (each `<commit>:events`, or a tree's id), in one git call; None
+    for one that isn't there."""
+    data = run(repo, "cat-file", "--batch", input="".join(f"{n}\n" for n in names).encode()).stdout
+    out, pos = [], 0
+    for _ in names:
         nl = data.index(b"\n", pos)
         header = data[pos:nl].split()
         if len(header) < 3 or header[1] != b"tree":  # "missing": a commit with no events/ yet
-            out[c], pos = {}, nl + 1
+            out.append(None)
+            pos = nl + 1
             continue
         size = int(header[2])
-        body, files, i = data[nl + 1:nl + 1 + size], {}, 0
+        body, entries, i = data[nl + 1:nl + 1 + size], [], 0
         while i < len(body):  # a tree's entries: "<mode> <name>\0<20-byte id>"
             sp, nul = body.index(b" ", i), body.index(b"\0", i)
-            files[body[sp + 1:nul].decode()] = body[nul + 1:nul + 21].hex()
+            entries.append((body[i:sp], body[sp + 1:nul].decode(), body[nul + 1:nul + 21].hex()))
             i = nul + 21
-        out[c], pos = files, nl + 1 + size + 1
+        out.append(entries)
+        pos = nl + 1 + size + 1
+    return out
+
+
+def event_trees(repo, commits: list[str]) -> dict[str, dict[str, str]]:
+    """{commit: {event file: blob}} for several commits, reading all their trees in two git calls at most: their
+    events/, then the folders in them, for a sharded log (see S.LOG_LAYOUTS)."""
+    if not commits:
+        return {}
+    tops = _trees(repo, [f"{c}:events" for c in commits])
+    folders = sorted({sha for entries in tops if entries for mode, _, sha in entries if mode == b"40000"})
+    inside = dict(zip(folders, _trees(repo, folders))) if folders else {}
+    out = {}
+    for c, entries in zip(commits, tops):
+        files = {}
+        for mode, name, sha in entries or []:
+            if mode == b"40000":
+                files.update({n: s for _, n, s in inside.get(sha) or []})
+                _sharded[(str(repo), c)] = True
+            else:
+                files[name] = sha
+        out[c] = files
     return out
 
 
@@ -622,7 +704,8 @@ def merge_coords(repo, ident: Identity, names: list[str]) -> None:
             if whole and (local is None or is_ancestor(repo, local, whole[0])):
                 cur = whole[0]
             else:
-                cur = _commit(repo, union, ([local] if local else []) + adding, "merge coord", author_env(ident))
+                cur = _commit(repo, union, ([local] if local else []) + adding, "merge coord", author_env(ident),
+                              writes_sharded(repo, local, *adding))
     if cur and cur != local:
         git(repo, "update-ref", REF, cur, local or ZERO)
     if cur:

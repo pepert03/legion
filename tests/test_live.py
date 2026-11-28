@@ -731,6 +731,30 @@ def test_a_newcomer_takes_the_log_whole_and_reads_only_what_came_after(relay, tm
     assert not live.keep_log(a)  # published a moment ago: not again for hours
 
 
+def test_a_newcomer_takes_the_fullest_copy_of_the_log_with_its_first_event_and_short_ones_arent_published(
+        relay, tmp_path, monkeypatch):
+    a, ana = clone(tmp_path, "ana#1")
+    c, cel = clone(tmp_path, "cel#1")
+    b, luis = clone(tmp_path, "luis#1")
+    record(a, ana, "project.init", project="p", integrators=[ana.author])
+    for i in range(20):
+        record(a, ana, "hub.message", text=f"m{i}")
+    late = [e for e in coordgit.read_events(a) if e["type"] == "hub.message"][:8]
+    coordgit.add_events(c, cel, late)  # a clone whose log is short: no project.init, eight events
+    ch = live.channel(c)
+    assert not live.put_log(c)  # it doesn't hand newcomers a log without the project's first event
+    # Had it (an older legion did), its copy is the newest: newcomers take the fullest one with the project in it.
+    assert live._put_chunks(c, ch, ch.blob(live.LOG2), live.bundle(late), {"commit": "", "events": 8}, 10.0)
+    assert live.put_log(a)
+    assert not live.put_log(a)  # one as full is there already
+    copies = live._log_copies(b, live.channel(b))
+    assert [x["events"] for x in copies] == [21, 8]
+    assert len(live.get_log(b, luis)) == 21
+    st = coordgit.state(b)
+    assert st.project and st.project["project"] == "p" and len(st.events) == 21
+    assert len(live.bundle(coordgit.read_events(a))) < 4000  # compressed together
+
+
 def test_relay_says_which_relays_answer_and_only_leaves_radicle(team, capsys, monkeypatch):
     from legion import cli
     b, luis = team("luis")

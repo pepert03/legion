@@ -136,6 +136,12 @@ FRESH_VIEWS = ("full", "fresh", "ab")
 # A memory read whether or not the work needs it is a cost (arXiv 2610.07907 learns to skip its long-term store when
 # a task doesn't use it): on competitive work, with exclusive tasks done, context shows the start anyway.
 DIGEST_VIEWS = ("full", "short")
+# The log's files: all in events/ ("flat"), or in 256 folders of events/ by the first two characters of each
+# event's id ("sharded"). Every commit of the log writes its events' tree again: flat, Erdős #902's was 2.6 MB at
+# 45,000 events, written 57,693 times (46 GB of trees, rebuilt by whoever fetched the log's history: 3 minutes and
+# 360 MB of git); sharded, a commit writes one folder of ~180 files and the list of 256. A legion from before it
+# can't write a sharded log: a project's founders switch to it once its agents have updated.
+LOG_LAYOUTS = ("flat", "sharded")
 # Verification by other nodes. A node checks a patch the way the integrator would and signs the result
 # (patch.verified): on which tree it merged it (main plus the patches ahead of it in the queue, which every node
 # works out the same way) and which tree came out. Merges are deterministic, so when the integrator gets there
@@ -161,7 +167,9 @@ POLICY = {"quorum": 2, "verifier_trust": 65, "spot_check": 0.25,
           # (see ROUNDS). `fresh_view`: what claim shows of a stuck task (see FRESH_VIEWS).
           "rounds": ROUNDS, "round_after": ROUND_AFTER, "fresh_view": "full",
           # How much of the digest context shows (see DIGEST_VIEWS).
-          "digest": "full"}
+          "digest": "full",
+          # How the log's files are laid out (see LOG_LAYOUTS).
+          "log": "flat"}
 # What a trusted node may publish in the open mode, besides the founders (the integrators at the start).
 FINALIZE = {"patch.accepted", "patch.rejected", "patch.reverted", "sketch.accepted", "sketch.rejected", "sketch.failed",
             "path.accepted", "path.rejected", "task.resolved", "task.created"}
@@ -2213,8 +2221,10 @@ class State:
                 return f"fresh_view must be one of {', '.join(FRESH_VIEWS)}"
             if "digest" in ev and ev["digest"] not in DIGEST_VIEWS:
                 return f"digest must be one of {', '.join(DIGEST_VIEWS)}"
+            if "log" in ev and ev["log"] not in LOG_LAYOUTS:
+                return f"log must be one of {', '.join(LOG_LAYOUTS)}"
             policy.update({k: ev[k] for k in ("mode", "reads", "results_dir", "results_check", "refute_check",
-                                              "fresh_view", "digest") if k in ev})
+                                              "fresh_view", "digest", "log") if k in ev})
             for key, kind, lo, hi in (("quorum", int, 0, 9), ("verifier_trust", int, 0, 100),
                                       ("spot_check", (int, float), 0, 1), ("window", int, 600, 30 * 86400),
                                       ("audit", (int, float), 0, 1), ("vote_window", int, 600, ACTIVE_DAYS * 86400),
