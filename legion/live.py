@@ -19,6 +19,7 @@ and offers the relays what came by git from nodes that don't use them yet (see B
 
 import atexit
 import base64
+import concurrent.futures
 import hashlib
 import json
 import lzma
@@ -684,21 +685,36 @@ def _log_copies(repo, ch: Channel, old: bool = False) -> list[dict]:
     return sorted(out, key=lambda c: (-c["events"], -len(c["pack"]) if c["commit"] else 0, -c["at"]))
 
 
-def _copies_under(repo, ch: Channel, tag: str, most: int = MAX_CHUNKS) -> list[dict]:
+def _paged(url: str, tag: str) -> list[dict]:
+    """Every envelope one relay holds under `tag`, page by page: each relay on its own, since a page from one says
+    nothing of where another's ends; from the oldest second seen, that second included, since hundreds of chunks
+    go out in one second (paged across relays, or from the second before, a copy of main was read as 612 of its
+    613 chunks, or 172 of 614)."""
     seen, until = {}, None
-    for _ in range(LOG_PAGES):  # every chunk: one page of PAGE held only parts of two copies of 332 chunks
+    for _ in range(LOG_PAGES):
         f = {"kinds": [KIND], "#t": [tag], "limit": PAGE}
         if until is not None:
             f["until"] = until
-        got, _ = nostr.query(relays(repo), [f], 20.0, grace=2.5)
+        try:
+            got, _ = nostr.query([url], [f], 20.0, grace=2.5)
+        except Exception:  # noqa: BLE001 - a relay down: the others may have it all
+            break
         fresh = [e for e in got if e.get("id") not in seen]
         for e in fresh:
             seen[e["id"]] = e
         if len(got) < PAGE or not fresh:
             break
-        # From the oldest second seen, that second included: hundreds of chunks go out in one second, and starting
-        # from the one before skipped those of it a page cut off (a copy of main was read as 612 of its 613).
         until = min(e.get("created_at", 0) for e in fresh)
+    return list(seen.values())
+
+
+def _copies_under(repo, ch: Channel, tag: str, most: int = MAX_CHUNKS) -> list[dict]:
+    seen: dict[str, dict] = {}
+    urls = relays(repo)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(urls))) as pool:
+        for got in pool.map(lambda u: _paged(u, tag), urls):
+            for e in got:
+                seen.setdefault(e.get("id"), e)
     copies: dict[str, dict] = {}
     for e in seen.values():
         data = ch.open(e.get("content"))
