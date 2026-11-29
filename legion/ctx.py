@@ -66,14 +66,19 @@ def remember_agent(repo) -> None:
 class Ctx:
     last = None  # the latest one made in this process: what a command's last lines read the agent's inbox from
 
-    def __init__(self, sync: bool = True):
+    def __init__(self, sync: bool = True, local_first: bool = False):
+        """`local_first`: a command that only records an event (send, note, heartbeat...) records it on what the
+        clone has and syncs after, catching up first only when what it looks for isn't there yet (catch_up). Synced
+        first, the event waited on the network: on muse's machine, ten agents at work and 1.3 GB free, three
+        `send`s in a row were killed for memory while syncing, before they recorded anything."""
         Ctx.last = self
         self.repo = repo_root()
         self.ident = need_identity(self.repo)
         remember_agent(self.repo)
         self.unreachable: list[str] = []
         self.unpublished: list[str] = []  # events recorded here that haven't gone out yet
-        if sync:
+        self.synced = False
+        if sync and not local_first:
             self.sync()
         else:
             self.reload()
@@ -102,6 +107,15 @@ class Ctx:
         """Pull what the network has and push what this clone recorded: one round of transport.sync, unless
         LEGION_SYNC=off says commands stay local (then `legion netsync`, or the sync process, does it)."""
         transport.sync(self)
+        self.synced = True
+
+    def catch_up(self) -> bool:
+        """For a command that records first (local_first): sync now, once, because what it looks for (a task, an
+        agent, a question) may be on the network and not in the clone yet. Whether it synced: False if it had."""
+        if self.synced:
+            return False
+        self.sync()
+        return True
 
     def _publish(self, wait: bool = False) -> bool:
         return transport.publish(self, wait)
@@ -111,11 +125,19 @@ class Ctx:
 
     def emit(self, type: str, **payload) -> dict:
         """Validate the event against the current state and, if valid, append it to the local coord."""
-        ev = E.create(self.ident, type, self.st.max_lamport + 1, **payload)
-        trial = coordgit.state(self.repo, extra=[ev])
-        err = next((e for x, e in trial.ignored if x.get("id") == ev["id"]), None)
-        if err:
-            raise Fail(f"event rejected: {err}")
+        while True:
+            ev = E.create(self.ident, type, self.st.max_lamport + 1, **payload)
+            # One state in memory, not two: the trial is the state with the event, and the one without it goes
+            # (a state of Erdős #902's 46,000 events is 120 MB, and a command held both: 337 MB at its peak).
+            self.st = None
+            trial = coordgit.state(self.repo, extra=[ev])
+            err = next((e for x, e in trial.ignored if x.get("id") == ev["id"]), None)
+            if not err:
+                break
+            del trial
+            self.reload()
+            if not self.catch_up():  # recorded first on what the clone had: what the network has may allow it
+                raise Fail(f"event rejected: {err}")
         # This machine's sync process may be merging into it. Not two minutes for the lock, in silence: on muse's
         # machine something held it through a whole claim, and that was most of the claim's 300 s. Without it, the
         # log may move between reading it and writing it, and the event is appended again to where it is by then.
@@ -145,6 +167,8 @@ class Ctx:
 
     def task(self, ref: str) -> S.Task:
         t = self.st.find_task(ref)
+        if not t and self.catch_up():
+            t = self.st.find_task(ref)
         if not t:
             raise Fail(f"there is no task {ref}")
         return t

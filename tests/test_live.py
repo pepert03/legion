@@ -385,6 +385,28 @@ def test_a_message_reaches_the_agent_it_names_and_is_handed_over_once(team, caps
     assert len(coordgit.state(b).messages) == 2
 
 
+def test_a_message_is_recorded_before_any_sync_so_one_killed_while_syncing_still_counts(team, monkeypatch):
+    """On muse's machine three `send`s in a row were killed for memory in the sync they began with, and recorded
+    nothing. A command that only records syncs after: killed there, its event is in the clone, and goes out with
+    the next command."""
+    from legion import cli, transport
+
+    class Killed(BaseException):
+        pass
+
+    a, ana = team("ana")
+    assert cli.main(["send", "luis#1", "first"]) == 0  # luis joined after ana's last sync: she catches up to find him
+
+    def killed(c):
+        raise Killed()
+
+    monkeypatch.setattr(transport, "sync", killed)
+    with pytest.raises(Killed):
+        cli.main(["send", "luis#1", "second"])
+    texts = [e.get("text") for e in coordgit.read_events(a) if e["type"] == "message.sent"]
+    assert texts == ["first", "second"]
+
+
 def test_a_message_decides_nothing_so_a_legion_that_drops_it_computes_the_same(team):
     """An older legion doesn't know the type and drops the event: the rest of the state must not depend on it."""
     from legion import cli

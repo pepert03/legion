@@ -1094,7 +1094,7 @@ def keep_claim(c: Ctx, t: S.Task) -> None:
 
 
 def cmd_heartbeat(args):
-    c = Ctx()
+    c = Ctx(local_first=True)
     t = c.task(args.task)
     if not c.holder_is_me(t.id):
         h = c.st.holder(t.id, time.time())
@@ -1756,7 +1756,7 @@ def cmd_policy(args):
 
 
 def cmd_note(args):
-    c = Ctx()
+    c = Ctx(local_first=True)
     t = c.task(args.task)
     notes = c.st.notes.get(t.id, [])
     if args.text:
@@ -1981,6 +1981,8 @@ def question_line(st: S.State, q: dict, width: int | None = 300) -> str:
 
 def find_question(c: Ctx, ref: str) -> dict:
     found = [q for qid, q in c.st.questions.items() if qid.startswith(ref)]
+    if not found and c.catch_up():
+        found = [q for qid, q in c.st.questions.items() if qid.startswith(ref)]
     if len(found) != 1:
         raise Fail(f"{'no question' if not found else 'several questions'} match {ref}: see them with `questions`")
     return found[0]
@@ -2190,7 +2192,7 @@ def cmd_brief(args):
 
 def cmd_ask(args):
     """Ask a concrete question on a task: something to settle, smaller than the task."""
-    c = Ctx()
+    c = Ctx(local_first=True)
     t = c.task(args.task)
     ev = c.emit("question.asked", task=t.id, text=args.text)
     c.sync()
@@ -2222,7 +2224,7 @@ def cmd_take(args):
 
 def cmd_answer(args):
     """Answer a question: settle it, or add what you found and leave it open."""
-    c = Ctx()
+    c = Ctx(local_first=True)
     q = find_question(c, args.question)
     result = c.task(args.result).id if args.result else None
     c.emit("question.answered", task=q["task"], question=q["ev"]["id"], text=args.text, settled=args.settled,
@@ -3064,14 +3066,20 @@ def cmd_update(args):
 
 
 def cmd_send(args):
-    c = Ctx()
-    names = set(c.st.names.values())
-    known = names | {S.owner(n) for n in names}
-    to = []
+    c = Ctx(local_first=True)
+
+    def known() -> set:
+        names = set(c.st.names.values())
+        return names | {S.owner(n) for n in names}
+
+    to, here = [], known()
     for spec in " ".join(args.to.replace(",", " ").split()).split():
         s = spec.lstrip("@")
-        task = None if s in known else c.st.find_task(s)
-        if s not in known and not task:
+        task = None if s in here else c.st.find_task(s)
+        if s not in here and not task and c.catch_up():  # an agent who joined since this clone last synced
+            here = known()
+            task = None if s in here else c.st.find_task(s)
+        if s not in here and not task:
             raise Fail(f"nobody and no task here is called {spec}: `python -m legion status` lists them (an agent "
                        "is ana#2; @ana is every agent of ana's; a task's key or id is everyone who worked on it)", 2)
         to.append(task.id if task else spec)
