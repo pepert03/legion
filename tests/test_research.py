@@ -109,7 +109,10 @@ def test_a_round_is_due_once_enough_agents_proposed_or_the_first_proposal_has_wa
     assert R.due(log.state(), tid, 1000.0) is None  # nothing proposed
     propose(log, ANA, tid, "sat", "Topic 1", "alpha beta gamma delta epsilon")
     st = log.state()
-    assert R.due(st, tid, 1000.0) is None and len(R.due(st, tid, 1000.0 + R.PROPOSE_WINDOW)) == 1
+    assert R.due(st, tid, 1000.0) is None and len(R.due(st, tid, 1000.0 + R.LONE_WAIT)) == 1
+    # A lone ordinary line waits for company longer than a round waits to fill: alone, it's three tasks for one
+    # session's narrow slice (in Erdős #902, sixteen rounds in a row of one line each).
+    assert R.due(st, tid, 1000.0 + R.PROPOSE_WINDOW) is None
     propose(log, BEA, tid, "paley", "Topic 2", "zeta eta theta iota kappa")
     st = log.state()
     chosen = R.due(st, tid, 1000.0)
@@ -696,3 +699,71 @@ def test_a_goals_words_reach_whoever_proposes_for_it_and_its_reopening_reaches_w
     assert said and "core conjecture" in said[-1]
     assert not [i for i in st.inbox(Identity.generate("eve").author, "eve", 1000.0) if "opened with new words" in i["text"]]
     assert line
+
+
+def test_a_line_says_what_its_goal_gains_if_it_succeeds():
+    """A line said how it differed and what it escaped, never what it would achieve: in Erdős #902 rounds of one
+    line each confirmed narrow slices for days, and no bound moved."""
+    log, tid = goal()
+    late = S.MOVES_FROM + 10
+    propose(log, ANA, tid, "sat", "Small cases by SAT", ts=late)
+    assert "say in `moves`" in why(log) and "what f gains" in why(log)
+    propose(log, ANA, tid, "sat", "Small cases by SAT", ts=late, moves="a slice")
+    assert "say in `moves`" in why(log)
+    ok = propose(log, ANA, tid, "sat", "Small cases by SAT", ts=late,
+                 moves="decides f(4) <= 66 or rules out every circulant tournament on 66 vertices")
+    old = propose(log, BEA, tid, "paley", "An earlier line", "zeta eta theta iota kappa")  # before MOVES_FROM
+    st = log.state()
+    assert ok["id"] in st.lines and old["id"] in st.lines
+    spec = R.spec_for(st, st.tasks[tid], [st.lines[ok["id"]]])
+    assert "IF IT SUCCEEDS, THE GOAL GAINS: decides f(4) <= 66" in spec["lines"][0]["task"]
+
+
+def test_a_theorem_proved_in_lean_in_a_rounds_folder_is_handed_out_to_land_before_any_task(tmp_path, monkeypatch):
+    """In Erdős #902 f(4) >= 52 was proved in Lean on 24 Nov and sat in its round's folder for six days, the goal
+    still saying 50, while rounds audited the step before it again."""
+    log, tid = goal()
+    log.add(BOSS, "project.policy", results_dir="Results", results_check="lake build {module}")
+    line = round_of(log, tid, "lean", 1)
+    path = "research/attacks/r1/lean-x/FFiftyTwo.lean"
+    f = log.add(CEL, "finding.stated", task=tid, line=line, cid="T", statement="theorem f_ge_52 : 52 <= f 4",
+                status="proved", kind="theorem", evidence=f"Lean 4, {path}: no sorry")
+    log.add(CEL, "finding.stated", task=tid, line=line, cid="L", statement="lemma reduction", status="proved",
+            evidence=f"Lean, {path}")
+    paper = log.add(CEL, "finding.stated", task=tid, line=line, cid="P", statement="on paper", status="proved",
+                    evidence="research/attacks/r1/lean-x/proof.md")
+    assert not R.unlanded(log.state())                                   # nobody confirmed it yet
+    for x in (f, paper):
+        log.add(BEA, "finding.judged", task=tid, finding=x["id"], verdict="confirmed", reason="compiled it")
+    log.add(BEA, "finding.judged", task=tid, finding=log.events[-4]["id"], verdict="confirmed", reason="yes")
+    st = log.state()
+    assert [x["ev"]["id"] for x in R.unlanded(st)] == [f["id"]]          # one per file, and only Lean
+    (tmp_path / ".git").mkdir()
+    author = types.SimpleNamespace(st=st, me=CEL.author, repo=tmp_path)
+    other = types.SimpleNamespace(st=st, me=ANA.author, repo=tmp_path / "ana")
+    (tmp_path / "ana" / ".git").mkdir(parents=True)
+    now = 1060.0
+    assert R.land_for(author, now)["ev"]["id"] == f["id"]                # its author, at once
+    assert R.land_for(other, now) is None and R.land_for(other, now + R.LAND_WAIT)["ev"]["id"] == f["id"]
+    text = R.land_text(st, R.land_for(author, now))
+    assert "Results/FFiftyTwo.lean" in text and f"legion result {st.tasks[tid].key}" in text and path in text
+    monkeypatch.setattr(R, "_hand", lambda c, args, kind, t, text: 7)
+    assert R.hand_land(author, None, st.findings[f["id"]], now) == 7
+    assert R.land_for(author, now + 60) is None                          # not on every claim
+    assert R.land_for(author, now + R.LAND_AGAIN + 1)["ev"]["id"] == f["id"]
+    log.add(CEL, "result.submitted", task=tid, key="f-ge-52", title="f >= 52", files=["Results/FFiftyTwo.lean"],
+            commit="c", branch=f"refs/legion/patches/{tid}/result-cel-1")
+    assert not log.state().ignored[-1:] or log.state().ignored[-1][0]["type"] != "result.submitted"
+    assert not R.unlanded(log.state())                                   # landed
+
+
+def test_claim_hands_a_deep_line_before_the_checks_and_lines_around_narrow_ones():
+    from legion.cli import claim_rank
+    st = types.SimpleNamespace(attempts_by=lambda tid, me: 0,
+                               has_line_in_round=lambda t, me, now, same_owner=False: False)
+    deep = types.SimpleNamespace(id="a", attack={"role": "line", "deep": True})
+    check = types.SimpleNamespace(id="b", attack={"role": "check"})
+    plain = types.SimpleNamespace(id="c", attack={"role": "line"})
+    idea = types.SimpleNamespace(id="d", attack={"role": "line", "kind": "idea"})
+    order = sorted([check, plain, deep, idea], key=lambda t: claim_rank(st, t, "me", 0.0))
+    assert order[:2] == [idea, deep]

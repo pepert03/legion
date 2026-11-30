@@ -28,7 +28,8 @@ them only to check that nothing changed. A task like that is opened as a **resea
 
 ```
 python -m legion line propose <task> --front sat-small-n --method compute --title "Decide n = 4" \
-    --file line.txt --learn "whether n = 4 is within a solver's reach" [--differs "..."] [--escapes "..."] \
+    --file line.txt --moves "decides f(4) <= 66, or rules out every circulant on 66 vertices" \
+    --learn "whether n = 4 is within a solver's reach" [--differs "..."] [--escapes "..."] \
     [--deep] [--needs kissat]
 ```
 
@@ -45,6 +46,9 @@ statement and a verdict's reason, 800 each. Longer is refused: write short.
   nobody tried here), exemplar (the smallest or most symmetric objects that exist for a case, by `legion sat`
   or a search under an assumed symmetry, and what a general construction could copy from them). Make yours if
   you can.
+- **Moves**: what the goal gains if the line **succeeds**: which bound moves and to what, which case gets
+  decided, or which whole family of approaches it closes for good. Required: a line that would move nothing
+  isn't worth a round. Aim at the goal, not at a slice of the last round.
 - **Learn**: what the project learns if the line **fails**. A line that teaches nothing when it fails isn't
   worth a round.
 - **Differs**: on a front that has lines already, what yours does that they didn't. Without it the line is

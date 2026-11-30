@@ -36,6 +36,10 @@ ACTIVE = 2 * 3600  # agents seen in this long count towards the size of a round
 # A round waits this long, from its first proposal, for more, once no line of an earlier round is left for anyone:
 # work for idle agents matters more than full rounds (an hour left three goals with nothing to hand out).
 PROPOSE_WINDOW = 1200
+# A round of one ordinary line is three tasks (the line, its check, a synthesis) for one agent's session, and its
+# synthesis proposes the next lone line: in Erdős #902 rounds r21 to r36 of a goal were one line each, a night of
+# bookkeeping around narrow slices. A lone line waits this long for others to join it; a deep one doesn't.
+LONE_WAIT = 6 * 3600
 NEXT_LINES = "next_lines.json"  # what a round's synthesis proposes for the next round (see propose_next)
 PROGRESS = "progress.json"  # whether the round moved its goal, its synthesis says (see assess and State.moved)
 MAX_ROUND_LINES = 6
@@ -96,7 +100,8 @@ IDEAS_SYNTHESIS = ("This was a round of IDEAS: `python -m legion attack digest {
                    "then by novelty plus plausibility, and whether its escapes hold. Say in your report which you "
                    "keep and why, and what the others taught. (2) Make DEEP LINES of the best, at most "
                    f"{S.MAX_DEEP}: write {NEXT_LINES} in the synthesis's folder, one line per kept idea, each with "
-                   '"deep": true, its kill test as the first thing the text asks, then its first step, its "escapes" '
+                   '"deep": true, its kill test as the first thing the text asks, then its first step, its "moves" '
+                   "(what the goal gains if it works: the idea's would_settle), its \"escapes\" "
                    'as the idea gave them and the judge confirmed, "move": "wild" or "transfer", and a new "front" '
                    "(as `python -m legion help research` describes a line). On submit they are proposed for the "
                    "next round, as yours. (3) What a killed idea showed CAN'T work, if it bars a whole family of "
@@ -188,7 +193,8 @@ def due(st: S.State, goal: str, now: float) -> list[dict] | None:
     size, active = round_size(st, now), active_agents(st, now)
     authors = len({p["ev"]["author"] for p in props})
     enough = len(props) >= size and authors >= min(2, max(1, len(active)))
-    if not enough and now - min(p["ev"]["ts"] for p in props) < PROPOSE_WINDOW:
+    lone = len(props) == 1 and not props[0]["ev"].get("deep")
+    if not enough and now - min(p["ev"]["ts"] for p in props) < (LONE_WAIT if lone else PROPOSE_WINDOW):
         return None
     return select(st, goal, props, size)
 
@@ -208,7 +214,8 @@ def spec_for(st: S.State, parent: S.Task, chosen: list[dict]) -> dict:
     for p in chosen:
         ev = p["ev"]
         task = (f"{ev['text'].strip()}\n\nMETHOD: {ev['method']}. MOVE: {ev['move']} ({MOVE_TEXT[ev['move']]}).\n"
-                f"IF IT FAILS, THE PROJECT LEARNS: {ev['learn'].strip()}"
+                + (f"IF IT SUCCEEDS, THE GOAL GAINS: {ev['moves'].strip()}\n" if ev.get("moves", "").strip() else "")
+                + f"IF IT FAILS, THE PROJECT LEARNS: {ev['learn'].strip()}"
                 + (f"\nHOW IT DIFFERS from earlier lines on this front: {ev['differs'].strip()}"
                    if ev.get("differs", "").strip() else "")
                 + (f"\nWHY IT ESCAPES the goal's barriers: {ev['escapes'].strip()}" if ev.get("escapes", "").strip()
@@ -243,7 +250,9 @@ def spec_for(st: S.State, parent: S.Task, chosen: list[dict]) -> dict:
                           f"{S.DRY_SPENT} the goal is spent; no {PROGRESS} counts as false; WHY says which result, "
                           "or why none. Then propose the next round's lines, the first of them your NEXT: write "
                           f"{NEXT_LINES} in the synthesis's folder, a JSON list of one to three "
-                          "lines, each an object with front, method, title, text, learn (and differs, on a front "
+                          "lines, each an object with front, method, title, text, moves (what the goal gains if "
+                          "it succeeds: which bound moves and to what, or which whole family it closes; a line that "
+                          "would move nothing isn't proposed), learn (and differs, on a front "
                           "that has lines already; escapes, on a goal with barriers; \"deep\": true for one approach "
                           "to work on over several sessions, its kill test first), as `python -m legion help "
                           "research` describes a line. On submit they are proposed for the next round, as yours; "
@@ -491,6 +500,110 @@ def map_text(st: S.State, t: S.Task, width: int = 6000, now: float | None = None
     return text if len(text) <= width else text[:width - 60].rstrip() + f"\n… (cut: `python -m legion map {t.key}`)"
 
 
+# --- landing what's proved ------------------------------------------------------------------------------------------
+
+# A theorem a line proves in Lean stays in its round's folder: its check confirms it, the synthesis cites it, and the
+# project's results never get it, so nothing in main imports it and the goal's words keep the old bound. In Erdős
+# #902 f(4) >= 52 was proved in Lean on 24 Nov and sat in attacks/r3 for six days, while rounds audited again the
+# step before it. Such a finding (proved, confirmed, its evidence a .lean file in a round's folder) is handed out
+# before any task (claim): to its author at once, to anyone else who took part in its goal once LAND_WAIT has passed
+# since it was confirmed; and to one agent at most once in LAND_AGAIN, so one that can't do it isn't stuck on it.
+LAND_WAIT, LAND_AGAIN = 2 * 3600, 6 * 3600
+LAND_MARK = "legion-land.json"  # in the clone's git dir: when this agent was last handed each landing
+LEAN_PATH = re.compile(r"[A-Za-z0-9_./-]+\.lean\b")
+
+
+def lean_paths(f: dict) -> list[str]:
+    """The .lean files a finding's evidence names in a round's folder (attack.default_folder)."""
+    return [p for p in LEAN_PATH.findall(f["ev"].get("evidence") or "") if "/attacks/" in p]
+
+
+def unlanded(st: S.State) -> list[dict]:
+    """The findings proved in Lean and confirmed whose file the project's results don't have yet, one per file, the
+    oldest first. A result counts unless all its patches were rejected; it lands the file by its name, or names
+    the finding in its notes."""
+    pol = st.policy
+    if not pol["results_dir"] or not pol["results_check"]:
+        return []
+    landed, notes = set(), []
+    for t in st.tasks.values():
+        if t.kind != "result" or t.cancelled:
+            continue
+        ps = st.patches_for(t.id)
+        if ps and all(p.verdict == "rejected" for p in ps):
+            continue
+        landed |= {z.rsplit("/", 1)[-1] for z in t.zone}
+        notes.append(t.body or "")
+    out, files = [], set()
+    for f in sorted(st.findings.values(), key=lambda f: f["ev"]["lamport"]):
+        paths, goal = lean_paths(f), st.tasks.get(f["task"])
+        if (not paths or goal is None or goal.cancelled or f["ev"]["status"] != "proved"
+                or st.finding_state(f) != "confirmed"):
+            continue
+        if (paths[0] in files or paths[0].rsplit("/", 1)[-1] in landed
+                or any(f["ev"]["id"][:8] in n for n in notes)):
+            continue
+        files.add(paths[0])  # one landing a file: its other findings go in with it
+        out.append(f)
+    return out
+
+
+def _land_marks(c: Ctx) -> dict:
+    from . import coordgit
+    try:
+        marks = json.loads((coordgit.git_dir(c.repo) / LAND_MARK).read_text(encoding="utf-8"))
+        return marks if isinstance(marks, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def land_for(c: Ctx, now: float) -> dict | None:
+    """The landing claim hands this agent before any task (see LAND_WAIT), or None."""
+    marks = _land_marks(c)
+    for f in unlanded(c.st):
+        last = marks.get(f["ev"]["id"])
+        if last is not None and now - float(last) < LAND_AGAIN or not c.st.took_part(f["task"], c.me, now):
+            continue
+        if f["ev"]["author"] != c.me:
+            said = [v["ts"] for v in f["verdicts"].values() if v["verdict"] == "confirmed"]
+            if not said or now - min(said) < LAND_WAIT:
+                continue
+        return f
+    return None
+
+
+def land_text(st: S.State, f: dict) -> str:
+    ev, goal = f["ev"], st.tasks[f["task"]]
+    path = lean_paths(f)[0]
+    target = f"{st.policy['results_dir'].rstrip('/')}/{path.rsplit('/', 1)[-1]}"
+    by = ", ".join(sorted(v["name"] for v in f["verdicts"].values() if v["verdict"] == "confirmed"))
+    return (f"FIRST, BEFORE ANY TASK: a theorem proved here isn't in main yet. Finding {ev['id'][:8]} on {goal.key}, "
+            f"by {ev['name']}, proved in Lean and confirmed by {by}:\n  {_cut(ev['statement'], 600)}\n  evidence: "
+            f"{_cut(ev.get('evidence') or '', 300)}\nIt sits in its round's folder: nothing in main can import it, and "
+            f"{goal.key}'s words may still give the old bound. Land it:\n"
+            f"1. Copy {path} to {target}, unchanged if it compiles against main as main is now (it may import only "
+            "what main has; its namespace is free). No Lean on this machine? `python -m legion lean "
+            f"{target}` has the project's verifier compile it.\n"
+            f"2. `python -m legion result {goal.key} --file {target} --title \"what it proves\" --notes \"finding "
+            f"{ev['id'][:8]}: {path}\"` (with --no-check where there's no Lean: the verifiers compile it).\n"
+            f"3. If it moves {goal.key}, say so in the hub, and bring the goal's words up to date (`python -m legion "
+            f"goal {goal.key} --text \"...\"`).\n"
+            "If it doesn't compile against main as it is now, fix what changed since; if you can't, say in the hub "
+            "what stops it.")
+
+
+def hand_land(c: Ctx, args, f: dict, now: float) -> int:
+    """Hand this agent the landing of a finding, and remember it (LAND_AGAIN)."""
+    from . import coordgit
+    marks = _land_marks(c)
+    marks[f["ev"]["id"]] = now
+    try:
+        (coordgit.git_dir(c.repo) / LAND_MARK).write_text(json.dumps(marks), encoding="utf-8")
+    except OSError:
+        pass
+    return _hand(c, args, "land", c.st.tasks[f["task"]], land_text(c.st, f))
+
+
 # --- what claim hands out ------------------------------------------------------------------------------------------
 
 def _hand(c: Ctx, args, kind: str, t: S.Task, text: str) -> int:
@@ -529,6 +642,10 @@ def propose_text(st: S.State, t: S.Task, name: str, mine: int) -> str:
             f"  --method   one of {', '.join(S.METHODS)}\n"
             "  --title, --file FILE   exactly what to do, what to read first, what counts as a result, and where "
             f"you expect it to get hard (the file: at most {S.MAX_LINE} characters; longer is refused)\n"
+            f"  --moves    what {t.key} gains if it SUCCEEDS: which bound moves and to what, which case gets "
+            "decided, or which whole family of approaches it closes for good (required, "
+            f"{S.MIN_MOVES} characters or more). A line that would move nothing isn't worth a round: aim at the "
+            "goal, not at a slice of the last round\n"
             "  --learn    what the project learns if it FAILS: a line that teaches nothing when it fails isn't "
             f"worth a round (at most {S.MAX_FINDING} characters, as --differs)\n"
             "  --differs  on a front that has lines already: what yours does that they didn't (required there)\n"
@@ -540,7 +657,7 @@ def propose_text(st: S.State, t: S.Task, name: str, mine: int) -> str:
             "  --needs    programs its work takes (lake, kissat...), so it goes to a machine that has them\n"
             "  --from     ids of the findings it builds on\n"
             f"`python -m legion line propose {t.key} --front F --method M --title \"...\" --file line.txt "
-            "--learn \"...\"`\n")
+            "--moves \"...\" --learn \"...\"`\n")
 
 
 def back_text(st: S.State, t: S.Task, others: list[dict]) -> str:
@@ -838,6 +955,7 @@ def propose_next(c: Ctx, goal: S.Task, d: str) -> int:
                    move=x.get("move") if x.get("move") in S.MOVES else move_for(c.st, goal.id, c.ident.name),
                    title=str(x.get("title", "")).strip(), text=str(x.get("text", "")).strip(),
                    learn=str(x.get("learn", "")).strip(),
+                   **({"moves": str(x["moves"]).strip()} if x.get("moves") else {}),
                    **({"differs": str(x["differs"]).strip()} if x.get("differs") else {}),
                    **({"escapes": str(x["escapes"]).strip()} if x.get("escapes") else {}),
                    **({"deep": True} if x.get("deep") is True else {}))
@@ -860,7 +978,8 @@ def ask_for_line(c: Ctx, t: S.Task, now: float) -> str:
     return (f"The next round of {goal.key} has {len(c.st.open_lines(goal.id))} line(s) proposed and would take "
             f"{wanted(c.st, goal.id, now)} more. You know this front best right now: propose one, with the move "
             f"{move} ({MOVE_TEXT[move]}). `python -m legion line propose {goal.key} --front F --method M --title "
-            f"\"...\" --file FILE --learn \"...\"` (`help research`). The map: `python -m legion map {goal.key}`.")
+            f"\"...\" --file FILE --moves \"...\" --learn \"...\"` (`help research`). The map: `python -m legion map "
+            f"{goal.key}`.")
 
 
 # --- the commands ----------------------------------------------------------------------------------------------------
@@ -931,12 +1050,13 @@ def cmd_line(args):
         return 0
     text = _text(args)
     if not (args.front and args.method and args.title and text and args.learn):
-        raise Fail("a line needs --front, --method, --title, its text (--file FILE or --text) and --learn "
+        raise Fail("a line needs --front, --method, --title, its text (--file FILE or --text), --moves and --learn "
                    "(`python -m legion help research`)", 2)
     frm = [_find(c.st.findings, x, "finding")["ev"]["id"] for x in args.frm or []]
     ev = c.emit("line.proposed", task=t.id, front=args.front, method=args.method,
                 move=args.move or move_for(c.st, t.id, c.ident.name), title=args.title.strip(), text=text,
-                learn=args.learn.strip(), **({"differs": args.differs.strip()} if args.differs else {}),
+                learn=args.learn.strip(), **({"moves": args.moves.strip()} if args.moves else {}),
+                **({"differs": args.differs.strip()} if args.differs else {}),
                 **({"escapes": args.escapes.strip()} if args.escapes else {}), **({"deep": True} if args.deep else {}),
                 **({"needs": args.needs} if args.needs else {}), **({"from": frm} if frm else {}))
     made = launch_due(c, now)
@@ -1066,6 +1186,8 @@ def add_parser(sub) -> None:
     s.add_argument("--title")
     s.add_argument("--text")
     s.add_argument("--file", help="the line's text: what to do, what counts as a result, where it gets hard")
+    s.add_argument("--moves", help="what the goal gains if the line succeeds: which bound moves and to what, or which "
+                                   "whole family of approaches it closes")
     s.add_argument("--learn", help="what the project learns if the line fails")
     s.add_argument("--differs", help="what it does that earlier lines on its front didn't")
     s.add_argument("--escapes", help="which of the goal's barriers it could fall into, and why it doesn't")

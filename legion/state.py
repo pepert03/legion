@@ -214,6 +214,11 @@ MAX_BARRIERS, MIN_ESCAPES = 24, 40
 # doesn't hold its round back, and letting it go between sessions doesn't make it stale. At most MAX_DEEP under way
 # on one goal.
 MAX_DEEP = 2
+# What a line is FOR (`moves`): what its goal gains if it succeeds, a bound and where it goes, a case decided, or a
+# whole family of approaches closed for good. A line had to say how it differs and what it escapes, never what it
+# would achieve: in Erdős #902 rounds of one line each confirmed narrow slices for days, and no bound moved. Asked
+# of the lines proposed from MOVES_FROM on (30 Nov 2026): the earlier ones stand as they were.
+MIN_MOVES, MOVES_FROM = 40, 1796040000
 # IDEA rounds: when a goal's rounds stop moving it (DRY_REFRAME), a round of ideas instead of lines: each agent, shown
 # only the goal and its barriers, proposes an approach from a field it is handed, others judge them against the map,
 # and the synthesis makes deep lines of the best. At most MAX_IDEA_ROUNDS in one dry streak.
@@ -1277,6 +1282,13 @@ class State:
             return f"say what the project learns if the line fails (learn), in at most {MAX_FINDING} characters"
         if not isinstance(differs, str) or len(differs) > MAX_FINDING:
             return f"differs is text of at most {MAX_FINDING} characters"
+        moves = ev.get("moves", "")
+        if not isinstance(moves, str) or len(moves) > MAX_FINDING:
+            return f"moves is text of at most {MAX_FINDING} characters"
+        if ev["ts"] >= MOVES_FROM and len(moves.strip()) < MIN_MOVES:
+            return (f"say in `moves` ({MIN_MOVES} characters or more) what {task.key} gains if the line succeeds: "
+                    "which bound moves and to what, which case gets decided, or which whole family of approaches it "
+                    "closes for good. A line that would move nothing isn't worth a round")
         escapes, deep = ev.get("escapes", ""), ev.get("deep", False)
         if not isinstance(escapes, str) or len(escapes) > MAX_FINDING:
             return f"escapes is text of at most {MAX_FINDING} characters"

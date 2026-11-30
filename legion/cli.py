@@ -724,10 +724,12 @@ def claim_rank(st: S.State, t: S.Task, me: str, now: float, circled=frozenset())
     """Where a free task comes in the order claim hands them to this agent: the lowest first. What it already tried
     since the task last advanced goes last. A round of ideas' pieces come first: short, and what a goal stuck in its
     rounds waits on (in Erdős #902, with 43 tasks open for five agents, its ideas and their judging sat untaken for
-    four hours). Then a round's lines go to hands that have none in it yet. Then each agent's own order, so they
-    collide less."""
+    four hours). Then a deep line: one approach at the goal itself, over several sessions, before the checks and
+    syntheses around narrow ones. Then a round's lines go to hands that have none in it yet. Then each agent's own
+    order, so they collide less."""
     return (st.attempts_by(t.id, me) > 0 or t.id in circled,
             t.attack.get("kind") != "idea",
+            not (t.attack.get("role") == "line" and t.attack.get("deep")),
             st.has_line_in_round(t, me, now),
             st.has_line_in_round(t, me, now, same_owner=True),
             hashlib.sha256((me + t.id).encode()).hexdigest())
@@ -770,6 +772,9 @@ def claim(c: Ctx, args, last: bool = True) -> int:
         # An agent going round in circles (S.State.plateau) is handed other tasks than the ones it circled first.
         plateau = c.st.plateau(c.me)
         circled = set(plateau["tasks"]) if plateau["flagged"] else set()
+        land = None if held else research.land_for(c, now)
+        if land is not None:  # a theorem proved in a round's folder and not in main yet comes before any task
+            return research.hand_land(c, args, land, now)
         if held:
             t = held[0]
         else:
