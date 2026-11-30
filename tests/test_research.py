@@ -276,17 +276,19 @@ def test_the_cycle_from_the_command_line(tmp_path, monkeypatch, capsys):
     line = tmp_path / "line.txt"
     line.write_text("Encode n = 4 as CNF and decide it with a SAT solver. Result: SAT with the tournament, or UNSAT "
                     "with the proof.", encoding="utf-8")
-    args = ["--method", "compute", "--file", str(line), "--learn", "whether n = 4 is within a solver's reach"]
+    args = ["--moves", "decides n = 4 exactly: SAT gives the tournament, UNSAT the proof", "--method", "compute", "--file", str(line), "--learn", "whether n = 4 is within a solver's reach"]
     assert main(["line", "propose", "f", "--front", "sat", "--title", "Decide n = 4 by SAT", *args]) == 0
     assert main(["line", "propose", "f", "--front", "sat", "--title", "Decide n = 5 by cubes", "--method", "compute",
-                 "--text", "Cube and conquer on the n = 5 encoding.", "--learn", "x"]) == 1  # the front has a line
+                 "--text", "Cube and conquer on the n = 5 encoding.", "--moves", "decides n = 5 exactly, SAT or UNSAT "
+                 "with its proof", "--learn", "x"]) == 1  # the front has a line
     assert "differs" in capsys.readouterr().err
     as_(repo, "luis")
     assert main(["line", "list", "f"]) == 0
     assert "aren't shown until you have proposed yours" in capsys.readouterr().out  # decide yours first
     assert main(["line", "propose", "f", "--front", "barrier", "--title", "Why Paley can't do it", "--method",
                  "barrier", "--text", "Prove that quadratic residue tournaments miss the bound by a log factor.",
-                 "--learn", "which hypothesis of the barrier fails"]) == 0
+                 "--moves", "closes the whole Paley family for the bound, with a proof", "--learn",
+                 "which hypothesis of the barrier fails"]) == 0
     shown = capsys.readouterr().out
     st = Ctx(sync=False).st
     assert "round r1 on f launched from 2 proposed line(s)" in shown  # two agents proposed: it's due, and luis may
@@ -472,7 +474,8 @@ def test_a_goals_old_whole_tasks_are_never_handed_out_by_claim(tmp_path, monkeyp
     capsys.readouterr()
     assert main(["claim"]) == 7 and "Propose ONE line" in capsys.readouterr().out
     assert main(["line", "propose", "f", "--front", "sat", "--method", "compute", "--title", "Decide n = 4",
-                 "--text", "Encode n = 4 as CNF and decide it.", "--learn", "whether it is in reach"]) == 0
+                 "--text", "Encode n = 4 as CNF and decide it.", "--moves", "decides n = 4 exactly, SAT or UNSAT "
+                 "with its proof", "--learn", "whether it is in reach"]) == 0
     capsys.readouterr()
     monkeypatch.setattr(S.State, "needs_brief", lambda self, *a, **k: None)
     assert main(["claim"]) == 5  # the goal asks nothing more of luis for now: not the old whole task, but wait
@@ -767,3 +770,16 @@ def test_claim_hands_a_deep_line_before_the_checks_and_lines_around_narrow_ones(
     idea = types.SimpleNamespace(id="d", attack={"role": "line", "kind": "idea"})
     order = sorted([check, plain, deep, idea], key=lambda t: claim_rank(st, t, "me", 0.0))
     assert order[:2] == [idea, deep]
+
+
+def test_an_open_goal_opened_again_with_no_words_keeps_them():
+    """Two agents told to read order-lower with `goal order-lower` opened it again with no words, and its rounds
+    were judged against nothing for a day."""
+    log, tid = goal()
+    log.add(BOSS, "goal.opened", task=tid)
+    assert "opening it again takes words" in why(log)
+    assert log.state().goals[tid]["text"] == "Any bound on f(n) nobody has counts."
+    log.add(BOSS, "goal.opened", task=tid, text="Now only a bound on f(5) counts.")
+    assert log.state().goals[tid]["text"] == "Now only a bound on f(5) counts."
+    log.add(BOSS, "goal.opened", task=tid, closed=True)
+    assert tid not in log.state().goals

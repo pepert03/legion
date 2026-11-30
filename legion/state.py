@@ -1115,6 +1115,12 @@ class State:
             self.goals.pop(task.id, None)
         elif task.cancelled or self.done(task.id):
             return "the task is already done"
+        elif task.id in self.goals and not ev.get("text", "").strip():
+            # Opened again with no words, it lost the ones it had, what counts as progress on it: in Erdős #902
+            # two agents told to read order-lower with `goal order-lower` wiped them, and its rounds were judged
+            # against nothing for a day. Reopening an open goal says what's new.
+            return (f"{task.key} is a research goal already: opening it again takes words, what counts as progress "
+                    "on it now or what is new (--text); `goal <task>` alone shows it")
         else:
             self.goals[task.id] = ev
         return None

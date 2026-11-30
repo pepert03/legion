@@ -1019,6 +1019,16 @@ def cmd_goal(args):
         return 0
     t = c.task(args.task)
     text = _text(args)
+    if t.id in c.st.goals and not text and not args.close:  # an open goal: shown, not opened again with no words
+        d = map_data(c.st, t, now)
+        out(args, {"task": t.key, "text": d["text"], "rounds": len(d["rounds"]), "dry": d["dry"], "spent": d["spent"],
+                   "barriers": len(d["barriers"]), "proposed": len(c.st.open_lines(t.id))},
+            f"{t.key} is a research goal. What counts as progress on it:\n{d['text'] or '(no words: a founder or a '
+            'trusted agent on it says them with --text)'}\n\n{len(d['rounds'])} round(s)"
+            + (", SPENT" if d["spent"] else f", {d['dry']} dry in a row" if d["dry"] else "")
+            + f"; {len(d['barriers'])} barrier(s) (`barrier {t.key}`); {len(c.st.open_lines(t.id))} line(s) proposed. "
+            f"Its map: `python -m legion map {t.key}`. To change its words: `goal {t.key} --text \"...\"`.")
+        return 0
     c.emit("goal.opened", task=t.id, **({"text": text} if text else {}), **({"closed": True} if args.close else {}))
     c.sync()
     print(f"{t.key} is no longer a research goal: claim hands it out like any task." if args.close else
@@ -1170,7 +1180,8 @@ def cmd_barrier(args):
 def add_parser(sub) -> None:
     s = sub.add_parser("goal", help="research goals: open problems worked on in rounds of proposed lines, never "
                                     "handed out whole (`help research`)")
-    s.add_argument("task", nargs="?", help="open this task as a research goal (none: list them)")
+    s.add_argument("task", nargs="?", help="open this task as a research goal; one that is already: show it "
+                                           "(none: list them)")
     s.add_argument("--text", help="what counts as progress on it; or, on a spent goal, what is new")
     s.add_argument("--file")
     s.add_argument("--close", action="store_true", help="it's no longer a research goal")
