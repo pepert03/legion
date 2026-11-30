@@ -994,7 +994,14 @@ def verify_one(c: Ctx, timeout: int, depth: int = 8, why: dict | None = None) ->
         stack = stacks.setdefault(handler(c.st, p.task, now), {"jobs": [], "onto": None})
         if len(stack["jobs"]) >= depth or any(j.patch.task == p.task for j in stack["jobs"]):
             continue
-        planned = plan(c, p, None if c.st.policy["mode"] == "open" else stack["onto"])
+        try:
+            planned = plan(c, p, None if c.st.policy["mode"] == "open" else stack["onto"])
+        except coordgit.GitError:
+            # Its commits can't be read here (one is built on a commit only its author's clone has): passed over,
+            # as finalize does. Raised, it ended `verify` at the first such patch, and in Erdős #902 the
+            # project's verifier checked nothing else for four hours, 22 patches ready behind it.
+            skip("git can't read what it's built on here (a commit only its author has)")
+            continue
         if isinstance(planned, Job):
             stack["jobs"].append(planned)
             stack["onto"] = planned.merged

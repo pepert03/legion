@@ -206,6 +206,25 @@ def test_a_patch_verified_by_a_quorum_goes_in_without_a_check(project):
     assert len(ev["verified_by"]) == 2
 
 
+def test_a_patch_built_on_a_commit_only_its_author_has_is_passed_over_not_the_end_of_verify(project, monkeypatch):
+    """instinct-pepe#5's patches were built on a main only its clone had: planning the first one raised a git error,
+    `verify` ended there, and the project's verifier checked nothing else for four hours."""
+    repo, tids, patch = project
+    patch("a", "ok\n")
+    patch("b", "ok\n")
+    plan = integrator.plan
+
+    def broken(c, p, onto=None):
+        if c.st.tasks[p.task].key == "a":
+            raise integrator.coordgit.GitError("git merge-tree failed: error: Could not read 41058bec")
+        return plan(c, p, onto)
+    monkeypatch.setattr(integrator, "plan", broken)
+    why = {}
+    job, outcome = integrator.verify_one(as_(repo, "luis"), 60, why=why)
+    assert (job.task.key, outcome) == ("b", "pass")
+    assert any("only its author has" in k for k in why)
+
+
 def test_verifications_of_a_patch_behind_another_still_match(project):
     repo, tids, patch = project
     patch("a", "ok\n")
