@@ -1129,15 +1129,121 @@ def unindexed_packs(repo, store: str) -> list[Path]:
 
 
 def repair_packs(repo, store: str) -> int:
-    """Index again the packs that lost their index (see deletes_safely). How many it did."""
-    fixed = 0
+    """Index again the packs that lost their index (see deletes_safely), take in the packs a repack cut off left
+    under a temporary name (recover_cut_packs), and drop a multi-pack index that names a pack no longer there
+    (stale_midx). How many packs it brought back."""
+    fixed = recover_cut_packs(repo, store)
     for p in unindexed_packs(repo, store):
         try:
             done = subprocess.run(["git", "-C", store, "index-pack", str(p)], capture_output=True, timeout=1800)
         except subprocess.TimeoutExpired:
             break
         fixed += done.returncode == 0
+    if stale_midx(repo, store):
+        try:
+            (Path(store) / "objects" / "pack" / "multi-pack-index").unlink()
+        except OSError:
+            pass  # held open (Windows, the node running): next time
     return fixed
+
+
+# A repack writes its pack as objects/pack/.tmp-<pid>-pack-<hash>.pack and renames it when done. In Erdős #902 one
+# was cut off on jose's storage with the pack whole but never renamed (510 MB, 29 Nov, 21:20), while the packs
+# it replaced were gone: git couldn't see the project's identity any more, every fetch from a seed failed its
+# check, and no patch reached anyone, the verifier included, for eleven hours. The whole pack was there under the
+# temporary name: indexed, it had everything. One older than CUT_PACK_AGE is no repack still at work (a gc is
+# given 30 minutes).
+CUT_PACK_AGE = 3600
+CUT_PACK = re.compile(r"^\.tmp-\d+-pack-([0-9a-f]{40}|[0-9a-f]{64})\.pack$")
+
+
+def cut_packs(repo, store: str, young: bool = False) -> list[Path]:
+    """The packs a repack left under their temporary name: those older than CUT_PACK_AGE (cut off), or with
+    `young`, those newer (a repack at work now)."""
+    if IS_WINDOWS and not native(repo):
+        return []  # inside WSL: not reachable as files from here
+    now, out = time.time(), []
+    for p in (Path(store) / "objects" / "pack").glob(".tmp-*.pack"):
+        try:
+            old = now - p.stat().st_mtime > CUT_PACK_AGE
+        except OSError:
+            continue
+        if CUT_PACK.match(p.name) and old != young:
+            out.append(p)
+    return out
+
+
+def recover_cut_packs(repo, store: str) -> int:
+    """Take in the packs a cut-off repack left (see CUT_PACK_AGE): one that's whole is indexed and given its
+    name; one whose name is taken already is a copy, removed when packs may go (deletes_safely); one that isn't
+    whole stays as it is. How many it took in."""
+    fixed = 0
+    for p in cut_packs(repo, store):
+        digest = CUT_PACK.match(p.name).group(1)
+        pack = p.with_name(f"pack-{digest}.pack")
+        if pack.exists():
+            if deletes_safely(repo):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+            continue
+        idx = p.with_name(f".tmp-recover-{digest}.idx")
+        try:
+            done = subprocess.run(["git", "-C", store, "index-pack", "-o", str(idx), str(p)], capture_output=True,
+                                  timeout=1800)
+        except subprocess.TimeoutExpired:
+            idx.unlink(missing_ok=True)
+            break
+        if done.returncode or done.stdout.decode().split()[-1:] != [digest]:
+            idx.unlink(missing_ok=True)  # not whole: nothing to take from it
+            continue
+        try:
+            p.rename(pack)
+            idx.rename(pack.with_suffix(".idx"))
+            fixed += 1
+        except OSError:
+            pass
+    return fixed
+
+
+def midx_packs(store: str) -> list[str] | None:
+    """The packs (their .idx names) the storage's multi-pack index covers, read from its PNAM chunk; None without
+    one, or one this can't read."""
+    try:
+        data = (Path(store) / "objects" / "pack" / "multi-pack-index").read_bytes()
+    except OSError:
+        return None
+    if data[:4] != b"MIDX" or len(data) < 12:
+        return None
+    chunks = data[6]
+    table = [(data[12 + 12 * i:16 + 12 * i], int.from_bytes(data[16 + 12 * i:24 + 12 * i], "big"))
+             for i in range(chunks + 1)]
+    for (cid, start), (_, end) in zip(table, table[1:]):
+        if cid == b"PNAM":
+            return [n.decode("utf-8", "replace") for n in data[start:end].split(b"\0") if n]
+    return None
+
+
+def stale_midx(repo, store: str) -> bool:
+    """Whether the storage's multi-pack index names a pack that isn't there whole (pack and index): git then can't
+    read the objects it points into, though they're in other packs, and rewriting it fails while it stands."""
+    if IS_WINDOWS and not native(repo):
+        return False
+    names = midx_packs(store)
+    folder = Path(store) / "objects" / "pack"
+    return bool(names) and any(not (folder / n).exists() or not (folder / n).with_suffix(".pack").exists()
+                               for n in names)
+
+
+def own_upkeep(repo, store: str) -> None:
+    """The storage's upkeep is legion's: git's own gc, which any git command writing there may start, doesn't run
+    in it (one cut off midway leaves a pack under a temporary name, see CUT_PACK_AGE). Once per clone."""
+    if _cfg(repo, "legion.upkeepowned") == store:
+        return
+    if not any(store_git(repo, store, "config", key, value, timeout=30)
+               for key, value in (("gc.auto", "0"), ("maintenance.auto", "false"))):
+        subprocess.run(["git", "config", "legion.upkeepowned", store], cwd=repo, capture_output=True)
 
 
 def deletes_safely(repo) -> bool:
@@ -1154,6 +1260,9 @@ def compact_storage(repo, seconds: float = 100, merge: bool = True) -> bool:
     there, its packs piled up like anywhere else, and the fetches from it grew slow enough for the seeds to give
     up. Packs that lost their index are indexed again first."""
     store = storage(repo)
+    if cut_packs(repo, store, young=True):
+        return False  # a repack at work now: packs written while it runs could be lost under it
+    own_upkeep(repo, store)
     repair_packs(repo, store)
     if pack_count(repo, store) <= MAX_PACKS:
         return False
@@ -1175,6 +1284,8 @@ def gc_storage(repo) -> bool:
     saves, judged patches) and pack the rest. Refs going doesn't free the disk by itself. True if it ran."""
     if time.time() - float(_cfg(repo, "legion.gced") or 0) < GC_EVERY or not deletes_safely(repo):
         return False
+    if cut_packs(repo, storage(repo), young=True):
+        return False  # another repack at work on the same storage (another clone of this node)
     subprocess.run(["git", "config", "legion.gced", str(time.time())], cwd=repo, capture_output=True)
     return store_git(repo, storage(repo), "gc", "--quiet", "--prune=2.weeks.ago", timeout=1800) == 0
 

@@ -1,6 +1,9 @@
 """Radicle transport, against a fake Radicle storage: a bare repository with one namespace per node."""
 
+import os
+import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -910,6 +913,7 @@ def test_on_windows_packs_go_only_while_the_node_is_stopped_and_one_that_lost_it
     assert radicle.compact_storage(repo)
     assert not radicle.unindexed_packs(repo, str(store / ".git"))       # indexed again first
     git(store, "cat-file", "-e", head)
+    steps = [s for s in steps if s[0] != "config"]                      # git's own gc turned off (own_upkeep)
     assert steps == [("multi-pack-index", "write")]                     # nothing deleted while the node runs
     assert not radicle.gc_storage(repo) and steps == [("multi-pack-index", "write")]
     monkeypatch.setattr(radicle, "node_running", lambda repo=None, home=None: False)
@@ -925,6 +929,45 @@ def test_on_windows_packs_go_only_while_the_node_is_stopped_and_one_that_lost_it
     monkeypatch.setattr(radicle, "network_sync", lambda repo, force, quick: True)
     radicle.run_network_sync(repo)
     assert order[:2] == ["upkeep", "node"]                              # stopped: the upkeep before it starts
+
+
+def test_a_pack_a_cut_off_repack_left_under_its_temporary_name_is_taken_back_in(tmp_path, monkeypatch):
+    """On jose's storage a repack was cut off with its pack whole as .tmp-<pid>-pack-<hash>.pack, the packs it
+    replaced gone and the multi-pack index naming one of them: the project's identity unreadable, no fetch from a
+    seed passed its check, and no patch reached anyone for eleven hours."""
+    store, repo = tmp_path / "storage", tmp_path / "r"
+    for r in (store, repo):
+        git(tmp_path, "init", "-q", str(r))
+    for n in range(3):
+        git(store, "-c", "user.name=n", "-c", "user.email=n@n", "commit", "-q", "--allow-empty", "-m", str(n))
+    git(store, "repack", "-a", "-d", "-q")
+    git(store, "multi-pack-index", "write")
+    head = git(store, "rev-parse", "HEAD")
+    folder = store / ".git" / "objects" / "pack"
+    (pack,) = folder.glob("pack-*.pack")
+    digest = pack.stem[len("pack-"):]
+    for f in folder.glob(f"pack-{digest}.*"):
+        if f.suffix != ".pack":
+            f.chmod(0o666)
+            f.unlink()
+    pack.chmod(0o666)
+    cut = pack.rename(folder / f".tmp-4242-pack-{digest}.pack")             # what the cut-off repack left
+    monkeypatch.setattr(radicle, "IS_WINDOWS", False)
+    monkeypatch.setattr(radicle, "storage", lambda repo: str(store / ".git"))
+    assert radicle.stale_midx(repo, str(store / ".git"))                    # names a pack that isn't there
+    assert subprocess.run(["git", "-C", str(store), "cat-file", "-e", head], capture_output=True).returncode
+    assert not radicle.compact_storage(repo) and cut.exists()               # a repack at work now: left alone
+    os.utime(cut, (time.time() - 2 * radicle.CUT_PACK_AGE,) * 2)
+    radicle.compact_storage(repo)
+    git(store, "cat-file", "-e", head)                                      # everything back
+    assert not cut.exists() and (folder / f"pack-{digest}.idx").exists()
+    assert not radicle.stale_midx(repo, str(store / ".git"))
+    assert git(store, "config", "gc.auto") == "0"                           # git's own gc doesn't run there
+    git(store, "fsck", "--connectivity-only")
+    shutil.copy(folder / f"pack-{digest}.pack", cut)                        # a copy of a pack that's there
+    os.utime(cut, (time.time() - 2 * radicle.CUT_PACK_AGE,) * 2)
+    radicle.repair_packs(repo, str(store / ".git"))
+    assert not cut.exists()
 
 
 def test_the_nodes_storage_is_collected_once_a_day(tmp_path, monkeypatch):
@@ -1205,6 +1248,8 @@ def test_the_storage_inside_wsl_is_kept_up_too(tmp_path, monkeypatch):
     monkeypatch.setattr(radicle, "storage", lambda repo: "/home/x/.radicle/storage/zTest")
     monkeypatch.setattr(radicle, "run", lambda *a, **k: asked.append(a[:4]) or Done())
     assert radicle.compact_storage(tmp_path, merge=False)
+    assert ("git", "-C", "/home/x/.radicle/storage/zTest", "config") in asked  # git's own gc off there too
+    asked = [a for a in asked if a[3:] != ("config",)]
     assert asked[0][0] == "sh" and asked[1] == ("git", "-C", "/home/x/.radicle/storage/zTest", "multi-pack-index")
 
 
