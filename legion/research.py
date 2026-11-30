@@ -1021,10 +1021,10 @@ def cmd_goal(args):
     text = _text(args)
     if t.id in c.st.goals and not text and not args.close:  # an open goal: shown, not opened again with no words
         d = map_data(c.st, t, now)
+        words = d["text"] or "(no words: a founder or a trusted agent on it says them with --text)"
         out(args, {"task": t.key, "text": d["text"], "rounds": len(d["rounds"]), "dry": d["dry"], "spent": d["spent"],
                    "barriers": len(d["barriers"]), "proposed": len(c.st.open_lines(t.id))},
-            f"{t.key} is a research goal. What counts as progress on it:\n{d['text'] or '(no words: a founder or a '
-            'trusted agent on it says them with --text)'}\n\n{len(d['rounds'])} round(s)"
+            f"{t.key} is a research goal. What counts as progress on it:\n{words}\n\n{len(d['rounds'])} round(s)"
             + (", SPENT" if d["spent"] else f", {d['dry']} dry in a row" if d["dry"] else "")
             + f"; {len(d['barriers'])} barrier(s) (`barrier {t.key}`); {len(c.st.open_lines(t.id))} line(s) proposed. "
             f"Its map: `python -m legion map {t.key}`. To change its words: `goal {t.key} --text \"...\"`.")
