@@ -290,6 +290,14 @@ def prepare_merge(c: Ctx, commit: str, branch: str, allowed: list, msg: str, ont
         # moved main before it, in Erdős #902), so the task stayed open. Checked on main as it is, it's accepted
         # with no merge of its own, instead of rejected as empty and done again by someone else.
         return head, head
+    if not files and foreign:
+        # Built on a main the project left, which held this work already (accepted there, its acceptance gone
+        # since): what it adds to that main is nothing, though this main lacks all of it. In Erdős #902 instinct-
+        # pepe#6 sent its work again from a clone still on the main left behind, and got "it changes nothing".
+        return reject(f"it changes nothing on the main it was built on ({foreign[:8]}), a main the project has left: "
+                      "your clone isn't on the project's main. Run `python -m legion relay fill` and `python -m legion "
+                      "status` (main must be the project's), then start the task again, bring your files back, and "
+                      "submit again", "empty")
     if not files:
         return reject("it changes nothing", "empty")
     outside = [f for f in files if not S.in_zone(f, allowed)]

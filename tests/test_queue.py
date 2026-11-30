@@ -285,6 +285,27 @@ def test_a_patch_built_on_a_main_this_one_left_brings_only_its_own_change(projec
     assert git(repo, "show", f"{merged}:b.txt") == "todo"
 
 
+def test_work_sent_again_from_a_clone_on_the_main_left_behind_is_told_so(project):
+    """instinct-pepe#6 sent its work again from a clone still on the main the project had left, which held that
+    work already: its change was nothing there, and it was told only "it changes nothing"."""
+    repo, tids, patch = project
+    c = Ctx()
+    c.emit("project.policy", mode="open")
+    start = git(repo, "rev-parse", "main")
+    git(repo, "checkout", "-q", "--detach", start)
+    (repo / "a.txt").write_text("ok\n")
+    git(repo, "-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qam", "a, accepted on the other main")
+    left = subprocess.run(["git", "commit-tree", git(repo, "rev-parse", "HEAD^{tree}"), "-p", start, "-m",
+                           "legion: a (ana#1, patch 0000)"], cwd=repo, env=integrator.FIXED_ENV, check=True,
+                          capture_output=True, text=True).stdout.strip()
+    git(repo, "checkout", "-q", "--detach", left)
+    git(repo, "-c", "user.name=x", "-c", "user.email=x@x", "commit", "-q", "--allow-empty", "-m", "a again")
+    commit = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "main")
+    verdict, why = integrator.prepare_merge(Ctx(), commit, "nowhere", ["a.txt"], "legion: a")
+    assert verdict == "rejected" and why["code"] == "empty" and "relay fill" in why["reason"] and left[:8] in why["reason"]
+
+
 def test_verifications_of_a_patch_behind_another_still_match(project):
     repo, tids, patch = project
     patch("a", "ok\n")
