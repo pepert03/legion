@@ -138,3 +138,71 @@ def test_a_long_check_keeps_the_lease_beating(monkeypatch):
     assert (code, out.strip()) == (0, "42") and len(beats) >= 3
     code, out = integrator.run_cmd('python -c "import time; time.sleep(5)"', ".", 1)
     assert code is None and "timed out" in out
+
+
+def fork_project():
+    """Main m0, an integrator A (the founder), another integrator E of another owner, and seven tasks with a patch."""
+    E5 = Identity.generate("eve#5")
+    log = project()
+    log.add(A, "integrator.vote", action="add", key=E5.author)
+    patches = []
+    for i in range(7):
+        t = S.task_id(log.add(A, "task.created", key=f"t{i}", title="t", zone=[f"f{i}"], accept="true"))
+        patches.append(log.add(AGENT, "patch.submitted", task=t, commit=f"c{i}", branch=f"legion/t{i}/1")["id"])
+    return log, E5, patches
+
+
+def test_a_record_whose_main_left_the_others_knows_it():
+    """E's record holds an accept no one else received (m0 -> e1): the founder's verdicts, five in a row from m0,
+    are all stale there. It's E's main that's off: what E builds rests on e1, which no one else has."""
+    log, E5, patches = fork_project()
+    own = log.add(E5, "patch.accepted", ts=1000.0, patch=patches[0], merge_commit="e1", base="m0")
+    base = "m0"
+    for i in range(1, 6):
+        log.add(A, "patch.accepted", ts=1000.0 + i, patch=patches[i], merge_commit=f"a{i}", base=base)
+        base = f"a{i}"
+    st = log.state()
+    assert st.main_tip == "e1"
+    f = st.forked(E5.author, 1100.0)
+    assert f and f["links"] == 5 and f["tip"] == "a5" and f["mine"] == "e1" and f["by"] == ["integrator#1"]
+    assert st.forked(E5.author, 1000.0 + S.FORK_WINDOW + 10) is None  # long ago: not now
+    # The founder's record, without E's accept, has nothing stale: nothing off.
+    log.events.remove(own)
+    assert log.state().main_tip == "a5" and log.state().forked(A.author, 1100.0) is None
+
+
+def test_a_record_behind_the_others_is_not_forked_and_one_agents_fork_doesnt_move_the_others():
+    log, E5, patches = fork_project()
+    # The founder built on e1, which this record never received: it's behind (missing events), not off.
+    base = "e1"
+    for i in range(1, 6):
+        log.add(A, "patch.accepted", ts=1000.0 + i, patch=patches[i], merge_commit=f"a{i}", base=base)
+        base = f"a{i}"
+    st = log.state()
+    assert st.main_tip == "m0" and st.forked(AGENT.author, 1100.0) is None
+    # E's own fork, five accepts in a row reaching a record that went on without them: E alone isn't enough to
+    # tell the others they're the ones off.
+    log2, E5, patches = fork_project()
+    log2.add(A, "patch.accepted", ts=999.0, patch=patches[0], merge_commit="a0", base="m0")
+    log2.events.insert(len(log2.events) - 1, log2.events.pop())  # still after the patches, before E's below
+    base = "m0"
+    for i in range(1, 6):
+        log2.add(E5, "patch.accepted", ts=1000.0 + i, patch=patches[i], merge_commit=f"e{i}", base=base)
+        base = f"e{i}"
+    st = log2.state()
+    st.integrators.discard(E5.author)  # a trusted agent of the open mode, not a founder
+    assert st.main_tip == "a0" and st.forked(AGENT.author, 1100.0) is None
+    st.integrators.add(E5.author)  # a founder's agent's verdicts do say it
+    assert st.forked(AGENT.author, 1100.0)
+
+
+def test_a_fork_heals_once_the_others_main_reaches_the_record():
+    log, E5, patches = fork_project()
+    log.add(E5, "patch.accepted", ts=1000.0, patch=patches[0], merge_commit="e1", base="m0")
+    base = "m0"
+    for i in range(1, 6):
+        log.add(A, "patch.accepted", ts=1000.0 + i, patch=patches[i], merge_commit=f"a{i}", base=base)
+        base = f"a{i}"
+    assert log.state().forked(E5.author, 1100.0)
+    log.add(A, "patch.accepted", ts=1050.0, patch=patches[6], merge_commit="a6", base="e1")  # on E's main again
+    assert log.state().forked(E5.author, 1100.0) is None

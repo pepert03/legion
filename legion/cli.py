@@ -645,8 +645,11 @@ def cmd_status(args):
                           "verdict": k.verdict, "outcome": k.outcome, "reason": k.reason,
                           "children": [st.tasks[c].key for c in k.child_ids]}
                          for k in sorted(st.sketches.values(), key=lambda k: k.lamport)],
-            "exclusive_done": st.exclusive_done()}
+            "exclusive_done": st.exclusive_done(), "forked": c.forked()}
     lines = [f"Project {data['project']} · you: {c.ident.name} ({c.ident.short})", "", status_table(st, now)]
+    fork = c.fork_text()
+    if fork:
+        lines[1:1] = ["", "WARNING: " + fork]
     if data["patches"]:
         lines += ["", "Patches:"]
         for p in data["patches"]:
@@ -742,6 +745,9 @@ def claim(c: Ctx, args, last: bool = True) -> int:
     # open, the hub is where it starts.
     greet = c.st.newcomer(c.me)
     join, back = False, None
+    fork = c.fork_text()  # a task taken on a main the others lack ends in a patch no one can verify
+    if fork:
+        raise Fail(fork, 3)
     if args.task:
         t = c.task(args.task)
         if t.key in c.ahead():
@@ -2433,6 +2439,9 @@ SAVE_HINT = ("You have commits on work/{tid} that nobody else can see: publish t
 def cmd_submit(args):
     c = Ctx()
     t = c.task(args.task)
+    fork = c.fork_text()
+    if fork:
+        raise Fail(fork, 3)
     if t.mode == "exclusive":
         if c.st.done(t.id) or t.key in c.ahead():
             raise Fail(f"task {t.key} is already done" + ("" if c.st.done(t.id) else ": main has it accepted, though "

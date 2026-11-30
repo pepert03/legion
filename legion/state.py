@@ -53,6 +53,14 @@ CLAIM_GRACE = 120
 # More agents active in the last ACTIVE_AGENTS seconds than tasks to work on: crowded. Then whoever holds a task
 # that splits is asked to split it, and whoever joins one to take a part of it, not to race for the whole.
 ACTIVE_AGENTS = 1800
+# A record whose main has left the project's: main, as the others move it, goes on without it. Every verdict of
+# theirs is "stale base" here (built on a main this record doesn't have), and every patch built here rests on a
+# main they don't have. In Erdős #902 instinct-pepe#5's record kept accepts the others never received; for twelve
+# hours it claimed a task every half hour and submitted twenty patches no one could verify, the tasks they held
+# (a deep line among them) closed to everyone else. FORK_LINKS verdicts of the others in a row (each built on the
+# one before), within FORK_WINDOW, with nothing of theirs this record took since: it's this record that's off.
+FORK_WINDOW, FORK_LINKS = 6 * 3600, 5
+STALE_BASE = "stale base: main moved on since this was computed"
 # Research, below the size of a task. A task's state of the art (task.brief) is one text that whoever works on it
 # keeps current: what's proved and where, what's ruled out and why, what's open, who's on which route. Questions
 # (question.asked) are concrete things to settle on a task, a computation, a lemma, a reference, or replicating a
@@ -732,6 +740,53 @@ class State:
                 if p["status"] == "open" and p["reason"].startswith("waiting for"):
                     self._tally(other, now)
         return None
+
+    def forked(self, me: str, now: float) -> dict | None:
+        """Whether main, as the others move it, has gone on without this record (see FORK_LINKS): None, or how
+        (the verdicts in a row, who published them, the main they reached). Only verdicts of other owners count,
+        in a row from one founder's agent or from two owners at least: one agent's own fork, whose verdicts
+        reach the others stale, doesn't make the others think they're the ones off."""
+        mine = owner(self.names.get(me, ""))
+        founders = {owner(self.names.get(a, "")) for a in self.integrators}
+        stale = {}
+        for ev, err in self.ignored:
+            if err == STALE_BASE and ev.get("merge_commit") and now - ev["ts"] < FORK_WINDOW                     and owner(ev.get("name", "")) != mine:
+                stale.setdefault(ev["merge_commit"], ev)
+        if len(stale) < FORK_LINKS:
+            return None
+        # The longest run of them in a row: each built on the main the one before reached.
+        depth: dict[str, int] = {}
+
+        def run(mc: str, seen: frozenset = frozenset()) -> int:
+            if mc not in depth:
+                base = stale[mc].get("base")
+                depth[mc] = 1 + (run(base, seen | {mc}) if base in stale and base not in seen else 0)
+            return depth[mc]
+        head = max(stale, key=lambda mc: (run(mc), stale[mc]["ts"]))
+        chain, mc = [], head
+        while mc in stale and stale[mc] not in chain:
+            chain.append(stale[mc])
+            mc = stale[mc].get("base")
+        owners = {owner(ev.get("name", "")) for ev in chain}
+        if len(chain) < FORK_LINKS or not (owners & founders or len(owners) >= 2):
+            return None
+        # Where they started from tells which side is off. A main this record had and then left (its own accepts
+        # went on from there, theirs didn't reach it): this record's main is the odd one, and what it builds rests
+        # on merges only it has. A main this record never reached: it's behind, missing events (Ctx.ahead), and
+        # what it builds still merges on theirs. In Erdős #902 the verifier's record held accepts the others never
+        # received for six hours; every other agent saw its verdicts stale, and its patches were checked all the same.
+        root = chain[-1].get("base")
+        history = {ev.get("merge_commit") or ev.get("commit") for ev in self.events
+                   if ev["type"] in FINALIZE or ev["type"] == "main.updated"}
+        if root == self.main_tip or root not in history:
+            return None
+        newest = max(ev["ts"] for ev in chain)
+        taken = [ev for ev in self.events if ev["type"] in FINALIZE and ev.get("merge_commit")
+                 and owner(ev.get("name", "")) != mine and ev["ts"] > newest]
+        if taken:  # the others' main reached this record since: whatever split off then has healed
+            return None
+        return {"links": len(chain), "since": min(ev["ts"] for ev in chain), "newest": newest,
+                "by": sorted({ev.get("name", "?") for ev in chain}), "tip": head, "mine": self.main_tip}
 
     def cooling(self, author: str, now: float) -> set[str]:
         """The tasks this agent let go of in the last COOLDOWN, released or reported failing: claim doesn't hand

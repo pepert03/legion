@@ -443,6 +443,29 @@ class Job:
         return self.patch.check or self.task.accept
 
 
+def unreadable(c: Ctx, p: S.Patch) -> tuple | None:
+    """The rejection of a patch built on a commit no one but its author has, once it has waited as long as a
+    missing commit waits (see MISSING_MAX); None if its history reads whole here (the error is something else), if
+    main itself doesn't (this node's store is at fault, not the patch), or if it may still come.
+
+    In Erdős #902 instinct-pepe#5's record had left the project's main, and every patch it built rested on merges
+    only its clone had: git couldn't read them anywhere else, they were passed over and never judged, and the twenty
+    tasks they held (a deep line among them) stayed closed to everyone for twelve hours. Rejected, the task is free
+    again and its author is told why."""
+    if coordgit.run(c.repo, "rev-list", "--quiet", p.commit).returncode == 0:
+        return None
+    tip = c.st.main_tip
+    if not tip or coordgit.run(c.repo, "rev-list", "--quiet", tip).returncode:
+        return None
+    age, heard = time.time() - p.ts, c.st.last_seen.get(p.author, 0) > p.ts + MISSING_HEARD
+    if age < MISSING_AFTER or not heard and age < MISSING_MAX:
+        return None
+    return reject("it's built on commits no one but you has (your clone's main isn't the project's: see `python -m "
+                  "legion status`), so it can't be merged or checked anywhere else. Bring your clone up to date, "
+                  f"start the task again from the project's main (`python -m legion start {p.task} --from <your "
+                  "saved work>`), and submit again.", "missing")
+
+
 def plan(c: Ctx, p: S.Patch, onto: str | None = None) -> Job | tuple | None:
     """The patch merged and ready to check, its rejection, or None to retry it later."""
     st, task = c.st, c.st.tasks[p.task]
@@ -459,8 +482,14 @@ def plan(c: Ctx, p: S.Patch, onto: str | None = None) -> Job | tuple | None:
                       "what replaces it (`start` again) and submit again", "base")
     if not st.ready(p):
         return None  # written ahead, on work still in review: it waits for its dependencies and that work
-    prepared = prepare_merge(c, p.commit, p.branch, task.zone, f"legion: {task.key} ({p.name}, patch {p.id[:8]})",
-                             onto=onto)
+    try:
+        prepared = prepare_merge(c, p.commit, p.branch, task.zone, f"legion: {task.key} ({p.name}, patch {p.id[:8]})",
+                                 onto=onto)
+    except coordgit.GitError:
+        lost = unreadable(c, p)
+        if lost:
+            return lost
+        raise
     missing = isinstance(prepared, tuple) and prepared[0] == "rejected" and prepared[1].get("code") == "missing"
     age, heard = time.time() - p.ts, st.last_seen.get(p.author, 0) > p.ts + MISSING_HEARD
     if missing and (age < MISSING_AFTER or not heard and age < MISSING_MAX):
@@ -1220,6 +1249,12 @@ def finalize(c: Ctx, log=print, keep_branches: bool = False, timeout: int = 600)
         # Its record misses accepts the others have: merged on its main, every verdict would be refused (stale base).
         log(f"legion: not finalizing: main, as trusted nodes publish it, has {len(ahead)} task(s) accepted that this "
             f"record hasn't received yet ({', '.join(sorted(ahead)[:3])}...). It waits for those events.")
+        return 0
+    fork = c.forked()
+    if fork:
+        # Its main isn't the others': what it accepted would be stale for them, and they for it.
+        log(f"legion: not finalizing: main, as the others move it, has gone on without this record "
+            f"({fork['links']} verdicts of {', '.join(fork['by'])} in a row, built on a main it lacks).")
         return 0
     follow_main(c)
     finish_interrupted(c, log)

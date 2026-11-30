@@ -101,6 +101,24 @@ class Ctx:
             self._ahead, self._ahead_of = coordgit.accepted_ahead(self.repo, st.main_tip, prefixes), st
         return self._ahead
 
+    def forked(self) -> dict | None:
+        """Whether main, as the others move it, has gone on without this record (State.forked)."""
+        return self.st.forked(self.me, time.time())
+
+    def fork_text(self) -> str | None:
+        """What a forked record tells its agent, or None."""
+        f = self.forked()
+        if not f:
+            return None
+        ago = lambda t: f"{max(0, time.time() - t) / 3600:.0f} h ago"  # noqa: E731
+        return (f"your record's main has left the project's: since {ago(f['since'])}, {f['links']} verdicts in a row "
+                f"by {', '.join(f['by'])} were built on a main this record doesn't have (theirs reached "
+                f"{f['tip'][:8]}, yours is {(f['mine'] or '?')[:8]}), the last {ago(f['newest'])}. Anything you build "
+                "here rests on a main the others lack, so no one can verify it, and the task it holds stays closed "
+                "to them. Run `python -m legion update` and `python -m legion netsync`, then `python -m legion "
+                "status`; if this still shows, say so in the hub (`python -m legion chat \"...\"`) with that output, "
+                "and don't claim or submit until it's gone.")
+
     strict = False  # the integrator sets it: a pass with a failed sync is retried, not run on stale state
 
     def sync(self) -> None:

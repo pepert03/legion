@@ -225,6 +225,39 @@ def test_a_patch_built_on_a_commit_only_its_author_has_is_passed_over_not_the_en
     assert any("only its author has" in k for k in why)
 
 
+def test_a_patch_resting_on_commits_no_one_else_has_is_rejected_once_it_has_waited(project, monkeypatch):
+    """instinct-pepe#5 built twenty patches on merges only its clone had: passed over, never judged, the tasks they
+    held stayed closed to everyone for twelve hours. Once it has waited as a missing commit waits, it's rejected,
+    and its author told why; before that it's left for later, as before."""
+    repo, tids, patch = project
+    git(repo, "checkout", "-q", "--detach", "main")
+    (repo / "x.txt").write_text("a merge only its author has\n")
+    git(repo, "add", "x.txt")
+    git(repo, "-c", "user.name=ana", "-c", "user.email=a@a", "commit", "-qm", "private main")
+    private = git(repo, "rev-parse", "HEAD")
+    (repo / "a.txt").write_text("ok\n")
+    git(repo, "-c", "user.name=ana", "-c", "user.email=a@a", "commit", "-qam", "a")
+    branch = coordgit.patch_branch(repo, tids["a"], make_project.people["boss"].short, 7)
+    coordgit.publish_patch(repo, branch)
+    agent = Identity.generate("eve#1")
+    make_project.add(agent, "patch.submitted", task=tids["a"], commit=git(repo, "rev-parse", "HEAD"), branch=branch)
+    git(repo, "checkout", "-q", "main")
+    obj = repo / git(repo, "rev-parse", "--git-path", f"objects/{private[:2]}/{private[2:]}")
+    obj.chmod(0o644)  # git leaves its objects read-only (on Windows, not removable so)
+    obj.unlink()  # the private main's commit: no one else has it
+    c = Ctx()
+    p = c.st.patches_for(tids["a"])[0]
+    with pytest.raises(coordgit.GitError):  # just sent: it may still come
+        integrator.plan(c, p)
+    monkeypatch.setattr(integrator, "MISSING_AFTER", 0)
+    monkeypatch.setattr(integrator, "MISSING_MAX", 0)
+    integrator.integrate_once(Ctx(), 60, log=lambda *_: None)
+    st = Ctx(sync=False).st
+    done = st.patches[p.id]
+    assert (done.verdict, done.code) == ("rejected", "missing") and "no one but you has" in done.reason
+    assert st.status(tids["a"], time.time()) == "open"  # free for anyone again
+
+
 def test_verifications_of_a_patch_behind_another_still_match(project):
     repo, tids, patch = project
     patch("a", "ok\n")
