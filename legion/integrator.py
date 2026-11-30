@@ -179,8 +179,23 @@ def git_at_least(major: int, minor: int) -> bool:
     return _git_version[0] >= (major, minor)
 
 
-def merge_tree(repo, head: str, commit: str) -> str | None:
-    """The tree of merging `commit` into `head`, on git objects alone, or None when they conflict.
+def own_base(repo, head: str, commit: str) -> str | None:
+    """The main a patch was built on, when this main doesn't have it: the newest merge legion made (every node makes
+    them with the same fixed author) that the patch carries and `head` lacks. None for a patch built on this main,
+    or on an older one of its own history.
+
+    In Erdős #902 the verifier's log took 2,762 old events it had lacked, and with them main was another: the 120
+    accepts since were on a main this one didn't have. Merged whole on it, every patch built since brought every
+    patch accepted before it on the other main, files outside its zone, and 47 good patches were rejected in an
+    hour for that. Only what the patch added to the main it was built on is its change."""
+    p = run(repo, "rev-list", "--topo-order", "-n", "1", f"--committer={FIXED_EMAIL}", commit, f"^{head}")
+    found = p.stdout.decode().strip() if p.returncode == 0 else ""
+    return found or None
+
+
+def merge_tree(repo, head: str, commit: str, base: str | None = None) -> str | None:
+    """The tree of merging `commit` into `head`, on git objects alone, or None when they conflict. With `base`,
+    only what `commit` changed since `base` is merged (see own_base): git 2.40 or later.
 
     `git merge-tree --write-tree` does it, since git 2.38. Ubuntu 22.04 ships 2.34, and so do Instinct's
     sandboxes: a patch waited there with nobody able to verify it, the one machine with a newer git having set it
@@ -189,6 +204,16 @@ def merge_tree(repo, head: str, commit: str) -> str | None:
     one can't merge it says so as an error, not as a conflict: the newer git may well merge it, and a
     verification is judged against the tree it names (see matches), so a tree that came out different counts
     for nothing rather than for a wrong main."""
+    if base is not None:
+        if not git_at_least(2, 40):
+            raise coordgit.GitError("this patch was built on a main this one doesn't have, and merging only its own "
+                                    "change needs git 2.40 or later: leave it to a node that has it")
+        m = run(repo, "merge-tree", "--write-tree", f"--merge-base={base}", head, commit)
+        if m.returncode == 1:
+            return None
+        if m.returncode:
+            raise coordgit.GitError(f"git merge-tree failed: {m.stderr.decode('utf-8', 'replace').strip()}")
+        return m.stdout.decode().split()[0]
     if git_at_least(2, 38) and not os.environ.get("LEGION_OLD_MERGE"):
         m = run(repo, "merge-tree", "--write-tree", head, commit)
         if m.returncode == 1:
@@ -253,13 +278,14 @@ def prepare_merge(c: Ctx, commit: str, branch: str, allowed: list, msg: str, ont
     # The merge runs on git objects (no worktree, no stash) and commands run on a plain copy of the files
     # in a short temporary path, so Windows' 260-character limit never gets in the way.
     # No container yet: with code from strangers this needs a sandbox.
-    tree = merge_tree(repo, head, commit)
+    foreign = own_base(repo, head, commit) if c.st.policy["mode"] == "open" else None
+    tree = merge_tree(repo, head, commit, base=foreign)
     if tree is None:
         return reject(f"conflicts with main: update your branch from {main}", "conflict")
     # What the patch changes is what merging it changes in main: a branch built on a dependency's patch carries
     # that patch too, and once it's in main it isn't this patch's change.
     files = [f for f in git(repo, "diff", "--name-only", head, tree).splitlines() if f]
-    if not files and run(repo, "merge-base", "--is-ancestor", commit, head).returncode == 0:
+    if not files and not foreign and run(repo, "merge-base", "--is-ancestor", commit, head).returncode == 0:
         # Its work is in main already: merged on an acceptance the state later dropped (events that arrived late
         # moved main before it, in Erdős #902), so the task stayed open. Checked on main as it is, it's accepted
         # with no merge of its own, instead of rejected as empty and done again by someone else.
@@ -270,7 +296,10 @@ def prepare_merge(c: Ctx, commit: str, branch: str, allowed: list, msg: str, ont
     if outside:
         return reject(f"touches files outside its zone ({', '.join(allowed)}): {', '.join(outside)}", "zone")
     env = FIXED_ENV if c.st.policy["mode"] == "open" else coordgit.author_env(c.ident)
-    merged = git(repo, "commit-tree", tree, "-p", head, "-p", commit, "-m", msg, env=env)
+    # Built on another main, its commit isn't a parent: main's history would take in that main's merges, and a
+    # patch accepted there, its commit then in main's history, would look merged here when its files aren't.
+    parents = ["-p", head] if foreign else ["-p", head, "-p", commit]
+    merged = git(repo, "commit-tree", tree, *parents, "-m", msg, env=env)
     return merged, head
 
 
@@ -378,6 +407,7 @@ def resolve_parents(c: Ctx, timeout: int, log=print, mine=lambda tid: True) -> i
 FRESH = bool(os.environ.get("LEGION_FRESH_REVIEWS"))
 # In the open mode every finalizer writes main's commits with the same author and date, so the same merge gives
 # the same commit on every node.
+FIXED_EMAIL = "legion@legion.local"  # who makes every merge on main in the open mode (see own_base)
 FIXED_ENV = dict(os.environ, GIT_AUTHOR_NAME="legion", GIT_AUTHOR_EMAIL="legion@legion.local",
                  GIT_AUTHOR_DATE="2000-01-01T00:00:00Z", GIT_COMMITTER_NAME="legion",
                  GIT_COMMITTER_EMAIL="legion@legion.local", GIT_COMMITTER_DATE="2000-01-01T00:00:00Z")

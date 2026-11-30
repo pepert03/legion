@@ -258,6 +258,33 @@ def test_a_patch_resting_on_commits_no_one_else_has_is_rejected_once_it_has_wait
     assert st.status(tids["a"], time.time()) == "open"  # free for anyone again
 
 
+def test_a_patch_built_on_a_main_this_one_left_brings_only_its_own_change(project, monkeypatch):
+    """The verifier's log took old events it lacked and main was another: merged whole, every patch built on the
+    main it had left brought the patches accepted there, outside its zone, and 47 good ones were rejected."""
+    repo, tids, patch = project
+    c = Ctx()
+    c.emit("project.policy", mode="open")
+    start = git(repo, "rev-parse", "main")
+    # The main this project left: a merge legion made (its fixed author) of a patch to b, not in this main.
+    git(repo, "checkout", "-q", "--detach", start)
+    (repo / "b.txt").write_text("from the other main\n")
+    git(repo, "-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qam", "b elsewhere")
+    other = subprocess.run(["git", "commit-tree", git(repo, "rev-parse", "HEAD^{tree}"), "-p", start, "-m",
+                            "legion: b (ana#1, patch 0000)"], cwd=repo, env=integrator.FIXED_ENV, check=True,
+                           capture_output=True, text=True).stdout.strip()
+    git(repo, "checkout", "-q", "--detach", other)
+    (repo / "a.txt").write_text("ok\n")
+    git(repo, "-c", "user.name=ana", "-c", "user.email=a@a", "commit", "-qam", "a, on the other main")
+    commit = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "main")
+    assert integrator.own_base(repo, start, commit) == other
+    merged, head = integrator.prepare_merge(Ctx(), commit, "nowhere", ["a.txt"], "legion: a")
+    changed = git(repo, "diff", "--name-only", head, merged).split()
+    assert changed == ["a.txt"]  # b.txt, the other main's, isn't its change
+    assert git(repo, "rev-parse", merged + "^@").split() == [head]  # and that main stays out of this one's history
+    assert git(repo, "show", f"{merged}:b.txt") == "todo"
+
+
 def test_verifications_of_a_patch_behind_another_still_match(project):
     repo, tids, patch = project
     patch("a", "ok\n")
