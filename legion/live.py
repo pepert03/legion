@@ -831,6 +831,69 @@ def get_main(repo, tip: str) -> str | None:
     return None
 
 
+# A clone that has been there a while takes, now and then, what the relays' copies of the log hold that it lacks.
+# Only newcomers read them before: in Erdős #902 2,762 events of muse-pepe#10's, from a fortnight before, sat in
+# every copy for weeks and never reached the clones that were already there, the verifier's among them. Every
+# clone that joined took them, and worked out another main from the same project (muse-pepe#10 trusted with
+# them, its round the one that stood, the verifier's 120 accepts since on tasks that weren't there); instinct-pepe#5
+# joined again to mend its clone and landed on a main the verifier didn't have. Two versions of one project lived
+# side by side for weeks; with this, for an hour at most.
+FILL_EVERY = 3600
+FILL_COPIES = 3  # the fullest copies read: what one clone lacks, another's copy may hold
+
+
+def fill_log(repo, ident, most: int = FILL_COPIES) -> list[dict]:
+    """Take what the fullest copies of the log on the relays hold that this clone lacks, each event checked by
+    its signature: the events that were new here."""
+    from .daemon import repo_lock
+    ch = channel(repo)
+    if ch is None:
+        return []
+    have, new = local_ids(repo), {}
+    for found in [c for c in _log_copies(repo, ch) if not c["commit"]][:most]:
+        for ev in unbundle(found.pop("pack")):
+            if ev.get("id") not in have and ev.get("id") not in new and signed(ev):
+                new[ev["id"]] = ev
+    if not new:
+        return []
+    with held(repo_lock(repo), wait=30):
+        coordgit.add_events(repo, ident, list(new.values()), verified=True)
+    mark(repo, list(new))
+    return list(new.values())
+
+
+def fill_due(repo) -> bool:
+    """Whether a clone that stays should read the relays' copies again (FILL_EVERY); marks it read if so."""
+    mine = folder(repo) / "filled-at"
+    try:
+        if time.time() - float(mine.read_text(encoding="utf-8")) < FILL_EVERY:
+            return False
+    except (OSError, ValueError):
+        pass
+    try:
+        mine.write_text(str(time.time()), encoding="utf-8")  # looked: not again before FILL_EVERY, whatever it finds
+    except OSError:
+        pass
+    return True
+
+
+def keep_whole(repo, ident, log=print, force: bool = False) -> int:
+    """For a process that stays (and `relay fill`): take what the relays' copies of the log hold that this clone
+    lacks, at most every FILL_EVERY unless forced, and say so, loudly when it moves main: the verdicts since
+    are worked out again on the main the whole log gives. How many events came."""
+    if not force and not fill_due(repo):
+        return 0
+    before = coordgit.state(repo).main_tip
+    new = fill_log(repo, ident)
+    if new:
+        after = coordgit.state(repo).main_tip
+        moved = (f"; with them main is {(after or '?')[:8]}, not {(before or '?')[:8]}: what was accepted on the "
+                 "other one is checked again on it" if after != before else "")
+        log(f"{time.strftime('%H:%M:%S')} {repo}: took {len(new)} events the relays' copies of the log held and "
+            f"this clone lacked{moved}")
+    return len(new)
+
+
 def keep_log(repo) -> bool:
     """For a process that stays: publish the log for newcomers, at most every SNAPSHOT_EVERY, if no copy out there
     is as full (put_log). Any clone, Radicle's too: newcomers come by invitation, through the relays, and in Erdős

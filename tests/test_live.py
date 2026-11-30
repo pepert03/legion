@@ -794,6 +794,38 @@ def test_a_clone_whose_log_is_short_fills_it_from_the_fullest_copy(relay, tmp_pa
     assert cli.main(["relay", "fill"]) == 0 and "no copy on the relays has any it lacks" in capsys.readouterr().out
 
 
+def test_a_clone_that_stays_takes_what_the_copies_hold_and_it_lacks_hourly_even_with_more_events_of_its_own(
+        relay, tmp_path, monkeypatch):
+    """muse-pepe#10's events of a fortnight before sat in every copy of the log for weeks: newcomers took them,
+    the clones already there never did, the verifier among them, and the two worked out different mains."""
+    a, ana = clone(tmp_path, "ana#1")
+    b, luis = clone(tmp_path, "luis#1")
+    c, cel = clone(tmp_path, "cel#1")
+    record(a, ana, "project.init", project="p", integrators=[ana.author])
+    for i in range(5):
+        record(a, ana, "hub.message", text=f"m{i}")
+    coordgit.add_events(b, luis, coordgit.read_events(a))
+    coordgit.add_events(c, cel, coordgit.read_events(a))
+    old = [record(a, ana, "hub.message", text=f"only in a's copy {i}") for i in range(3)]
+    assert live.put_log(a)  # 9 events
+    other = record(c, cel, "hub.message", text="only in c's copy")
+    ch = live.channel(c)
+    assert live._put_chunks(c, ch, ch.blob(live.LOG2), live.bundle(coordgit.read_events(c)), {"commit": "", "events": 7},
+                            10.0)
+    for i in range(10):  # b has more events than either copy, and still lacks some of each
+        record(b, luis, "hub.message", text=f"b's own {i}")
+    lines = []
+    assert live.keep_whole(b, luis, log=lines.append) == 4
+    ids = live.local_ids(b)
+    assert all(e["id"] in ids for e in old + [other]) and "took 4 events" in lines[0]
+    assert live.keep_whole(b, luis, log=lines.append) == 0 and len(lines) == 1  # not again within the hour
+    late = record(a, ana, "hub.message", text="later")
+    assert live.put_log(a)  # a fuller copy now: 10 events
+    assert live.keep_whole(b, luis, log=lines.append) == 0  # due in an hour
+    monkeypatch.setattr(live, "FILL_EVERY", 0)
+    assert live.keep_whole(b, luis, log=lines.append) == 1 and late["id"] in live.local_ids(b)
+
+
 def test_a_newcomer_takes_mains_latest_commit_whole_without_its_history(relay, tmp_path):
     a, ana = clone(tmp_path, "ana#1")
     b, luis = clone(tmp_path, "luis#1")

@@ -214,6 +214,15 @@ jobs:
           while cycle == 0 or time.time() - started < until:  # always one cycle, however short the run asked for
               cycle += 1
               t0, done = time.time(), 0
+              # What the relays' copies of the log hold and this clone lacks, hourly: only newcomers read them
+              # before, and for weeks the verifier worked out another main than every clone that joined.
+              try:
+                  q = subprocess.run([sys.executable, "-m", "legion", "relay", "fill", "--due"], capture_output=True,
+                                     text=True, timeout=900)
+                  if q.stdout.strip():
+                      print(q.stdout[-1500:], flush=True)
+              except subprocess.TimeoutExpired:
+                  print("relay fill ran over fifteen minutes", flush=True)
               while time.time() - t0 < every - 120:  # one cycle's checks end before the next starts
                   p = subprocess.run([sys.executable, "-m", "legion", "verify", "--json", "--timeout", "1500"],
                                      capture_output=True, text=True)

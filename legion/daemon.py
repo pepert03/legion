@@ -189,6 +189,10 @@ def keep_live(repo: str, ident, log=print) -> bool:
     sent = _live[repo][1].round()
     if sent:
         log(f"{time.strftime('%H:%M:%S')} {repo}: offered the relays {sent} events that came by git")
+    try:  # what the relays' copies of the log hold and this clone lacks, now and then (live.FILL_EVERY)
+        live.keep_whole(repo, ident, log)
+    except (OSError, coordgit.GitError) as e:
+        log(f"{time.strftime('%H:%M:%S')} {repo}: couldn't read the relays' copies of the log ({e})")
     return True
 
 
