@@ -306,6 +306,21 @@ def test_work_sent_again_from_a_clone_on_the_main_left_behind_is_told_so(project
     assert verdict == "rejected" and why["code"] == "empty" and "relay fill" in why["reason"] and left[:8] in why["reason"]
 
 
+def test_a_patch_whose_commit_never_arrives_is_rejected_once_it_has_waited_hours(project, monkeypatch):
+    """instinct-pepe#6 sent 13 patches from a clone that never published their commits: their events arrived, the
+    commits never did, and the tasks stayed in review for good, closed to everyone, the author's own claims too."""
+    repo, tids, patch = project
+    make_project.add(Identity.generate("eve#6"), "patch.submitted", task=tids["a"], commit="f" * 40,
+                     branch=coordgit.patch_branch(repo, tids["a"], "eve", 1))
+    c = Ctx()
+    p = c.st.patches_for(tids["a"])[0]
+    assert integrator.plan(c, p) is None  # gossip may bring it yet
+    monkeypatch.setattr(integrator, "MISSING_AFTER", 0)
+    monkeypatch.setattr(integrator, "MISSING_MAX", 0)
+    verdict, why = integrator.plan(Ctx(), p)
+    assert verdict == "rejected" and why["code"] == "missing" and "never reached" in why["reason"] and "late" not in why
+
+
 def test_verifications_of_a_patch_behind_another_still_match(project):
     repo, tids, patch = project
     patch("a", "ok\n")

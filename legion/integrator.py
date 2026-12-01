@@ -263,7 +263,13 @@ def prepare_merge(c: Ctx, commit: str, branch: str, allowed: list, msg: str, ont
         return "rejected", {"reason": f"branch {branch} not found", "code": "missing"}
     if not coordgit.need_commit(repo, commit, branch, 5):
         if coordgit.is_p2p(repo):
-            return None  # the event arrived before the commit: gossip will bring it on a later sync
+            # The event arrived before the commit: gossip brings it on a later sync, so plan waits (MISSING_MAX).
+            # A commit that never comes, though, held its task in review for good: in Erdős #902 instinct-pepe#6
+            # sent 13 patches from a clone that never published their commits, and for ten hours nobody could
+            # verify them, nor take the tasks again (a task in review can't be claimed).
+            return "rejected", {"reason": "its commit never reached the project (the patch's event did, its commit "
+                                          "didn't): send it again from a clone that publishes it", "code": "missing",
+                                "late": True}
         return "rejected", {"reason": "the commit is not on its branch", "code": "missing"}
     head = onto or tip or git(repo, "rev-parse", main + "^{commit}")
     # A rejection read off the merge (it conflicts, it changes nothing, it leaves its zone) holds for the main it
@@ -532,6 +538,8 @@ def plan(c: Ctx, p: S.Patch, onto: str | None = None) -> Job | tuple | None:
     age, heard = time.time() - p.ts, st.last_seen.get(p.author, 0) > p.ts + MISSING_HEARD
     if missing and (age < MISSING_AFTER or not heard and age < MISSING_MAX):
         return None  # not here yet (a slow network), or another integrator judged it and dropped its branch
+    if missing and prepared[1].pop("late", False) and age < MISSING_MAX:
+        return None  # by gossip a commit can take hours behind its event, whoever is heard meanwhile
     if prepared is None or isinstance(prepared, tuple) and prepared[0] == "rejected":
         return prepared
     merged, head = prepared
