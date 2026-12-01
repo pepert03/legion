@@ -783,3 +783,37 @@ def test_an_open_goal_opened_again_with_no_words_keeps_them():
     assert log.state().goals[tid]["text"] == "Now only a bound on f(5) counts."
     log.add(BOSS, "goal.opened", task=tid, closed=True)
     assert tid not in log.state().goals
+
+
+def test_a_next_step_a_finding_names_is_shown_to_whoever_proposes_until_a_line_takes_it_up():
+    """claude-pepe#6's sessions on order-lower, outside the rounds, left their next step in a finding's words and a
+    hub message; nothing turned it into work, as a round's synthesis does with what it leaves open."""
+    log, tid = goal()
+    f = log.add(ANA, "finding.stated", task=tid, statement="No first-moment cover test beats transfer.",
+                status="dead end", next="Try the second moments of the avoider count on deep mixed classes.")
+    log.add(ANA, "finding.stated", task=tid, statement="Depth 2 is sharp.", status="proved")
+    gone = log.add(ANA, "finding.stated", task=tid, statement="f(4) >= 60", status="proved", next="Push to 61.")
+    log.add(BEA, "finding.judged", task=tid, finding=gone["id"], verdict="refuted", reason="the census misses a case")
+    st = log.state()
+    assert [x["ev"]["id"] for x in st.open_next(tid)] == [f["id"]]  # a refuted one leads nowhere
+    text = R.next_text(st, st.tasks[tid])
+    assert f["id"][:8] in text and "second moments" in text and "--from" in text
+    assert "second moments" in R.propose_text(st, st.tasks[tid], "bea", 0)
+    propose(log, BEA, tid, "moments", "Second moments of the avoider count", **{"from": [f["id"]]})
+    st = log.state()
+    assert st.open_next(tid) == [] and R.next_text(st, st.tasks[tid]) == ""  # taken up
+    log.add(ANA, "finding.stated", task=tid, statement="x", status="partial", next="y" * (S.MAX_FINDING + 1))
+    assert why(log) == f"next is text of at most {S.MAX_FINDING} characters"
+
+
+def test_findings_stated_outside_the_rounds_are_judged_first():
+    """A round's findings have its check to judge them; those stated outside the rounds had nobody."""
+    log, tid = goal()
+    outside = log.add(ANA, "finding.stated", task=tid, statement="Depth 2 is sharp.", status="proved")
+    st = log.state()
+    for k in range(6):  # older ones of a round's lines, which alone would fill the first few handed out
+        inside = dict(st.findings[outside["id"]], line="t-someline", verdicts={})
+        inside["ev"] = dict(outside, id=f"{k:016d}", lamport=k)
+        st.findings[inside["ev"]["id"]] = inside
+    picks = {st.finding_for(Identity.generate(f"x{i}").author, f"x{i}")["ev"]["id"] for i in range(30)}
+    assert outside["id"] in picks

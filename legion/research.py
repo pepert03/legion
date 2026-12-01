@@ -636,7 +636,8 @@ def propose_text(st: S.State, t: S.Task, name: str, mine: int) -> str:
             + "Decide your line BEFORE you look at the proposals of others: they aren't shown to you until you "
             "have yours, because agents shown each other's ideas first converge on them.\n\n"
             + map_text(st, t, 7000) + "\n\n"
-            "A line is one agent's work for one session (about 80 steps) with a definite deliverable: something "
+            + next_text(st, t)
+            + "A line is one agent's work for one session (about 80 steps) with a definite deliverable: something "
             "decided, proved, computed or refuted. Not \"explore X\". Say:\n"
             "  --front    its direction: one of the fronts above, or a new one (a short key, like sat-small-n)\n"
             f"  --method   one of {', '.join(S.METHODS)}\n"
@@ -658,6 +659,18 @@ def propose_text(st: S.State, t: S.Task, name: str, mine: int) -> str:
             "  --from     ids of the findings it builds on\n"
             f"`python -m legion line propose {t.key} --front F --method M --title \"...\" --file line.txt "
             "--moves \"...\" --learn \"...\"`\n")
+
+
+def next_text(st: S.State, t: S.Task, most: int = 4) -> str:
+    """The next steps findings on the goal name and no line has taken up yet (State.open_next), for whoever
+    proposes a line: "" if none."""
+    rows = st.open_next(t.id)[:most]
+    if not rows:
+        return ""
+    return ("NEXT STEPS that findings on this goal name and no line has taken up yet. If yours is one of them, "
+            "build on it (`--from <id>`), and it's taken:\n"
+            + "\n".join(f"  {f['ev']['id'][:8]} ({f['ev']['status']}, {f['ev']['name']}): {f['ev']['next'][:400]}"
+                        for f in rows) + "\n\n")
 
 
 def back_text(st: S.State, t: S.Task, others: list[dict]) -> str:
@@ -1102,12 +1115,20 @@ def cmd_finding(args):
                    "[--evidence where] [--check how] [--front F] [--kind K]`", 2)
     line = c.task(args.line).id if args.line else None
     frm = [_find(c.st.findings, x, "finding")["ev"]["id"] for x in args.frm or []]
+    nxt = (getattr(args, "next", None) or "").strip()
     ev = c.emit("finding.stated", task=t.id, statement=statement, status=args.status, kind=args.kind or "finding",
                 **{k: v for k, v in (("evidence", args.evidence), ("check", args.check), ("front", args.front),
-                                     ("line", line)) if v}, **({"from": frm} if frm else {}))
+                                     ("line", line), ("next", nxt)) if v}, **({"from": frm} if frm else {}))
     c.sync()
     print(f"Finding {ev['id'][:8]} is on the map of {t.key}, unchecked until an agent other than you judges it "
           f"(`python -m legion finding judge {ev['id'][:8]} confirmed --reason \"...\"`).")
+    if nxt and t.id in c.st.goals:
+        print(f"Its next step is shown to whoever proposes a line on {t.key} until a line builds on it. You know it "
+              f"best now: propose it yourself (`python -m legion line propose {t.key} --front F --method M --title "
+              f"\"...\" --file FILE --moves \"...\" --learn \"...\" --from {ev['id'][:8]}`).")
+    elif not nxt and line is None and t.id in c.st.goals and args.status in ("partial", "dead end", "unproved"):
+        print(f"If something is left to try from here, say it: `--next \"...\"` on the finding, or a line on {t.key} "
+              "with `--from` it. Outside a round nothing else turns it into work.")
     return 0
 
 
@@ -1220,6 +1241,8 @@ def add_parser(sub) -> None:
     s.add_argument("--front")
     s.add_argument("--line", help="the round's line it came from")
     s.add_argument("--from", dest="frm", nargs="*", help="findings it rests on")
+    s.add_argument("--next", help="add: the next step it leaves open; shown to whoever proposes a line on the goal "
+                                  "until a line builds on it (--from)")
     s.add_argument("--reason", help="judge: what you checked yourself and what you found")
     s.add_argument("--text")
     s.add_argument("--file")

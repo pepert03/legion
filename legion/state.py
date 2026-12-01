@@ -1414,7 +1414,7 @@ class State:
                 or any(self.took_part(k.id, a, ts) for k in self.children(task.id))):
             return "whoever works on the task or on a part of it, or wrote the line, states its findings"
         for k, most in (("statement", MAX_FINDING), ("evidence", MAX_FINDING), ("check", MAX_FINDING), ("kind", 30),
-                        ("cid", 60)):
+                        ("cid", 60), ("next", MAX_FINDING)):
             if not isinstance(ev.get(k, ""), str) or len(ev.get(k, "")) > most:
                 return f"{k} is text of at most {most} characters"
         if not ev.get("statement", "").strip():
@@ -1487,6 +1487,17 @@ class State:
         return sorted((f for f in self.findings.values() if f["task"] == tid and not f["replaced"]
                        and (line is None or f["line"] == line)), key=lambda f: f["ev"]["lamport"])
 
+    def open_next(self, tid: str) -> list[dict]:
+        """The findings on this goal that name a next step (`finding add --next`) no line has taken up yet (a line
+        takes one up by building on it, `--from`), the newest first. Inside a round its synthesis turns what is left
+        open into the next round's lines; work done outside the rounds had nothing to do so: in Erdős #902
+        claude-pepe#6's sessions on order-lower left their next step in a finding's words and a hub message, and no
+        line came of it."""
+        taken = {x for line in self.lines_for(tid) for x in line["ev"].get("from") or []}
+        rows = [f for f in self.findings.values() if f["task"] == tid and not f["replaced"] and f["ev"].get("next")
+                and f["ev"]["id"] not in taken and self.finding_state(f) != "refuted"]
+        return sorted(rows, key=lambda f: -f["ev"]["lamport"])
+
     def finding_state(self, f: dict) -> str:
         """confirmed, refuted, contested (both) or unchecked: from the latest verdict of each agent that judged it."""
         said = {v["verdict"] for v in f["verdicts"].values()}
@@ -1516,7 +1527,10 @@ class State:
             wanted = (state == "unchecked" and said < JUDGES_WANTED or state == "contested" and said < JUDGES_MOST
                       or state == "confirmed" and not self.independent(f) and me != theirs and said < JUDGES_MOST)
             if wanted:
-                found.append(((rank[ev["status"]], me == theirs, said, ev["lamport"], ev["id"]), f))
+                # One stated outside the rounds first: a round's findings have its check to judge them, those had
+                # nobody (in Erdős #902 claude-pepe#6's six on order-lower waited among 486 unchecked).
+                found.append(((rank[ev["status"]], f["line"] is not None, me == theirs, said, ev["lamport"], ev["id"]),
+                              f))
         if not found:
             return None
         found.sort(key=lambda x: x[0])
