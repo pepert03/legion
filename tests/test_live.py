@@ -846,6 +846,31 @@ def test_a_newcomer_takes_mains_latest_commit_whole_without_its_history(relay, t
     assert log.returncode == 0 and len(log.stdout.splitlines()) == 1  # its history isn't here, and git knows
 
 
+def test_a_clone_whose_main_wont_come_commit_by_commit_takes_mains_snapshot(relay, tmp_path, monkeypatch):
+    """Three clones of relays alone held main's commit in part for a day (a chain of packs too long, or gone from
+    the relays): legion/main never moved and every `start` came out empty, until each was handed a bundle."""
+    from legion import transport
+    a, ana = clone(tmp_path, "ana#1")
+    b, luis = clone(tmp_path, "luis#1")
+    g = lambda *args: subprocess.run(["git", *args], cwd=a, check=True, capture_output=True, text=True).stdout.strip()  # noqa: E731
+    for i in range(3):
+        (a / f"f{i}.txt").write_text(f"file {i}\n")
+        g("add", f"f{i}.txt")
+        g("-c", "user.name=a", "-c", "user.email=a@a", "commit", "-q", "-m", f"c{i}")
+    tip = g("rev-parse", "HEAD")
+    g("update-ref", coordgit.MAIN, tip)
+    assert live.put_main(a)  # what the verifier publishes; no pack of the commit itself is on the relays
+    assert transport._fetch_main is coordgit.fetch_main
+    assert coordgit.update_main(b, tip, fetch=True)
+    assert coordgit.rev(b, coordgit.MAIN) == tip and coordgit.complete(b, tip)
+    # Tried at most every half hour: tens of megabytes each time.
+    other = "f" * 40
+    assert not coordgit.update_main(b, other, fetch=True)
+    assert not transport._fetch_main(b, tip) or coordgit.complete(b, tip)
+    monkeypatch.setattr(live, "MAIN_EVERY", 3600)
+    assert live.main_due(a) and not live.main_due(a)  # an hour between, and only when main moved
+
+
 def test_relay_says_which_relays_answer_and_only_leaves_radicle(team, capsys, monkeypatch):
     from legion import cli
     b, luis = team("luis")

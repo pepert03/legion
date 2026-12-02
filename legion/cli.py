@@ -3234,6 +3234,13 @@ def cmd_relay(args):
         return 0
     if args.action == "snapshot":  # the log whole, and main's files, for newcomers
         from . import live
+        if getattr(args, "main", False):  # main's files alone, for a loop that stays (the verifier's)
+            if getattr(args, "due", False) and not live.main_due(repo):
+                return 0
+            done = live.put_main(repo)
+            print("Main's files: " + ("its latest commit is on the relays now, without its history." if done else
+                                      "on the relays already (or this clone doesn't have them whole)."))
+            return 0
         done = live.put_log(repo)
         print("The log is on the relays for newcomers: " + ("this clone's copy, the fullest." if done else
               "a copy as full as this clone's was there already (or no relay took it)."))
@@ -3842,8 +3849,9 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("relay", help="the relays this clone talks through: whether they answer, and `only` to "
                                      "leave Radicle for them")
     s.add_argument("action", nargs="?", default="status", choices=["status", "only", "on", "off", "snapshot", "fill"])
-    s.add_argument("--due", action="store_true", help="with fill: only if the last one was an hour ago or more "
-                                                       "(for a loop that stays, as the verifier's)")
+    s.add_argument("--due", action="store_true", help="with fill, or snapshot --main: only if the last one was an "
+                                                       "hour ago or more (for a loop that stays, as the verifier's)")
+    s.add_argument("--main", action="store_true", help="with snapshot: main's files alone, not the log")
     s.set_defaults(func=cmd_relay)
 
     s = sub.add_parser("hooks", help="have Claude Code hand you what comes for you in the middle of a session")

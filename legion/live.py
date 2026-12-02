@@ -787,6 +787,28 @@ def _take_copy(repo, ident, found: dict) -> list[dict] | None:
 MAIN_SNAPSHOT, SNAPSHOT_CHUNKS = "main-snapshot", 1500  # chunks: 60 MB
 
 
+MAIN_EVERY = 3600  # a loop that stays publishes main's files at most this often, and only when main moved
+
+
+def main_due(repo) -> bool:
+    """Whether a loop that stays should publish main's files again: an hour since the last time, and main moved.
+    Clones of relays alone rebuild main commit by commit from it (transport._fetch_main): published only as the
+    verifier's run started, it could be six hours and hundreds of accepts behind."""
+    mine = folder(repo) / "main-at"
+    tip = coordgit.state(repo).main_tip or "-"
+    try:
+        at, was = mine.read_text(encoding="utf-8").split()
+        if time.time() - float(at) < MAIN_EVERY or was == tip:
+            return False
+    except (OSError, ValueError):
+        pass
+    try:
+        mine.write_text(f"{time.time()} {tip}", encoding="utf-8")
+    except OSError:
+        pass
+    return True
+
+
 def put_main(repo, timeout: float = 120.0) -> bool:
     """Publish main's latest commit whole, without its history, unless the relays have it already. True if it did."""
     ch = channel(repo)

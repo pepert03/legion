@@ -39,6 +39,36 @@ def _fetch_commit(repo, sha: str, ref: str | None, wait: float) -> bool:
 
 coordgit.fetch_commit = _fetch_commit
 
+MAIN_AGAIN = 1800  # seconds before a clone tries main's snapshot again: it's tens of megabytes
+
+
+def _fetch_main(repo, sha: str) -> bool:
+    """Main's commit whole when the commits it was made on didn't come one by one: the relays' copy of main without
+    its history (live.put_main, the verifier's, refreshed hourly), then what came after it commit by commit, as
+    a newcomer gets main. Tried at most every MAIN_AGAIN. Whether `sha` is here whole now."""
+    if not live.enabled(repo):
+        return False
+    mark = live.folder(repo) / "main-tried"
+    try:
+        if time.time() - float(mark.read_text(encoding="utf-8")) < MAIN_AGAIN:
+            return False
+    except (OSError, ValueError):
+        pass
+    try:
+        mark.write_text(str(time.time()), encoding="utf-8")
+    except OSError:
+        pass
+    try:
+        got = live.get_main(repo, sha)
+        if got and got != sha:
+            live.get_commit(repo, sha, wait=5)
+    except Exception:  # noqa: BLE001 (the network's trouble: main stays where it was)
+        return False
+    return coordgit.has_commit(repo, sha) and coordgit.complete(repo, sha)
+
+
+coordgit.fetch_main = _fetch_main
+
 
 def watch(repo, ident, on_new=None, serve: bool = False):
     """For a process that stays (legion run, legion wait): stay subscribed to the relays for this clone, so what

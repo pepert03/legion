@@ -834,6 +834,7 @@ def changed_files(repo, commits) -> dict[str, list[str]]:
 
 
 fetch_commit = None  # set by the transport: (repo, sha, ref, wait) -> whether it brought the commit
+fetch_main = None  # set by the transport: (repo, sha) -> whether main's commit is here whole now, by other means
 
 
 def need_commit(repo, sha: str | None, ref: str | None = None, wait: float = 0.0) -> bool:
@@ -862,7 +863,11 @@ def update_main(repo, tip: str | None, fetch: bool = False) -> bool:
     # (a few seconds for a node that stays to publish it, when the relays don't hold it: a main an older legion
     # made went out by git alone.) Never a main with trees missing: `start` checks out from it.
     if not (need_commit(repo, tip, wait=5) if fetch else has_commit(repo, tip) and complete(repo, tip)):
-        return False
+        # Commit by commit it didn't come whole: a clone far behind, or a pack in the chain gone from the relays.
+        # In Erdős #902 three clones of relays alone held main's commit in part for a day, legion/main never moved
+        # and every `start` came out empty, until a bundle of main was handed to each by hand.
+        if not (fetch and fetch_main is not None and fetch_main(repo, tip)):
+            return False
     moved = at.get(PUB + "main") != tip
     git(repo, "update-ref", MAIN, tip)
     git(repo, "update-ref", PUB + "main", tip)

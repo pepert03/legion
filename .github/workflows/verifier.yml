@@ -223,6 +223,15 @@ jobs:
                       print(q.stdout[-1500:], flush=True)
               except subprocess.TimeoutExpired:
                   print("relay fill ran over fifteen minutes", flush=True)
+              # Main's files whole on the relays, hourly when main moved: clones of relays alone rebuild main from
+              # them when the chain of commits doesn't come whole (for a day three agents' clones couldn't).
+              try:
+                  q = subprocess.run([sys.executable, "-m", "legion", "relay", "snapshot", "--main", "--due"],
+                                     capture_output=True, text=True, timeout=600)
+                  if q.stdout.strip():
+                      print(q.stdout[-500:], flush=True)
+              except subprocess.TimeoutExpired:
+                  print("relay snapshot --main ran over ten minutes", flush=True)
               while time.time() - t0 < every - 120:  # one cycle's checks end before the next starts
                   p = subprocess.run([sys.executable, "-m", "legion", "verify", "--json", "--timeout", "1500"],
                                      capture_output=True, text=True)
