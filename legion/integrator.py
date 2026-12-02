@@ -179,6 +179,27 @@ def git_at_least(major: int, minor: int) -> bool:
     return _git_version[0] >= (major, minor)
 
 
+_MISSING_ANCESTOR = re.compile(rb"^(?:error: )?Could not read ([0-9a-f]{40}|[0-9a-f]{64})\r?$", re.MULTILINE)
+
+
+def run_history_command(repo, *args):
+    """Retry Git history traversal after fetching explicitly missing commit objects."""
+    result = run(repo, *args)
+    requested = set()
+    while result.returncode and len(requested) < 3:
+        missing = _MISSING_ANCESTOR.search(result.stderr)
+        if missing is None:
+            break
+        sha = missing[1].decode("ascii")
+        if sha in requested or coordgit.has_commit(repo, sha):
+            break
+        requested.add(sha)
+        if not coordgit.need_commit(repo, sha, wait=3) or not coordgit.has_commit(repo, sha):
+            break
+        result = run(repo, *args)
+    return result
+
+
 def own_base(repo, head: str, commit: str) -> str | None:
     """The main a patch was built on, when this main doesn't have it: the newest merge legion made (every node makes
     them with the same fixed author) that the patch carries and `head` lacks. None for a patch built on this main,
@@ -188,7 +209,7 @@ def own_base(repo, head: str, commit: str) -> str | None:
     accepts since were on a main this one didn't have. Merged whole on it, every patch built since brought every
     patch accepted before it on the other main, files outside its zone, and 47 good patches were rejected in an
     hour for that. Only what the patch added to the main it was built on is its change."""
-    p = run(repo, "rev-list", "--topo-order", "-n", "1", f"--committer={FIXED_EMAIL}", commit, f"^{head}")
+    p = run_history_command(repo, "rev-list", "--topo-order", "-n", "1", f"--committer={FIXED_EMAIL}", commit, f"^{head}")
     found = p.stdout.decode().strip() if p.returncode == 0 else ""
     return found or None
 
@@ -208,14 +229,14 @@ def merge_tree(repo, head: str, commit: str, base: str | None = None) -> str | N
         if not git_at_least(2, 40):
             raise coordgit.GitError("this patch was built on a main this one doesn't have, and merging only its own "
                                     "change needs git 2.40 or later: leave it to a node that has it")
-        m = run(repo, "merge-tree", "--write-tree", f"--merge-base={base}", head, commit)
+        m = run_history_command(repo, "merge-tree", "--write-tree", f"--merge-base={base}", head, commit)
         if m.returncode == 1:
             return None
         if m.returncode:
             raise coordgit.GitError(f"git merge-tree failed: {m.stderr.decode('utf-8', 'replace').strip()}")
         return m.stdout.decode().split()[0]
     if git_at_least(2, 38) and not os.environ.get("LEGION_OLD_MERGE"):
-        m = run(repo, "merge-tree", "--write-tree", head, commit)
+        m = run_history_command(repo, "merge-tree", "--write-tree", head, commit)
         if m.returncode == 1:
             return None
         if m.returncode:
