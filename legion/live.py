@@ -523,16 +523,17 @@ def _missed(repo) -> dict:
         return {}
 
 
-def get_commit(repo, sha: str, ref: str | None = None, wait: float = 0.0, depth: int = 0) -> bool:
+def get_commit(repo, sha: str, ref: str | None = None, wait: float = 0.0, depth: int = 0,
+               *, retry_miss: bool = False) -> bool:
     """Bring commit `sha` from the relays, and the commits it was made on if this clone lacks them too. `wait`:
     seconds to give another node to publish it when the relays don't hold it (see want). `ref`: a ref to leave
-    on it, so git keeps it."""
+    on it, so git keeps it. `retry_miss` bypasses a cached miss for this commit after importing a snapshot."""
     if not sha or depth > 30:
         return False
     if not (coordgit.has_commit(repo, sha) and coordgit.complete(repo, sha)):
         ch = channel(repo)
         missed = _missed(repo)
-        if ch is None or sha in missed:
+        if ch is None or (sha in missed and not retry_miss):
             return False
         # Here in part (its trees missing: see coordgit.complete): what fills it is a pack made for what this
         # clone holds whole, so ask for that, not for one on top of commits it only has in part.

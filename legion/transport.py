@@ -61,7 +61,8 @@ def _fetch_main(repo, sha: str) -> bool:
     try:
         got = live.get_main(repo, sha)
         if got and got != sha:
-            live.get_commit(repo, sha, wait=5)
+            # The previous fetch can have cached a miss before the base was available.
+            live.get_commit(repo, sha, wait=5, retry_miss=True)
     except Exception:  # noqa: BLE001 (the network's trouble: main stays where it was)
         return False
     return coordgit.has_commit(repo, sha) and coordgit.complete(repo, sha)
