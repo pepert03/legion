@@ -31,3 +31,15 @@ def test_cli_help_preserves_output_with_an_open_reader():
     )
     assert b"# Attacks:" in result.stdout
     assert result.stderr == b""
+
+
+def test_an_einval_that_isnt_a_closed_stdout_still_raises(monkeypatch):
+    """On Windows a closed pipe fails with EINVAL; any other EINVAL must not be swallowed as one."""
+    import errno
+    from legion import cli
+
+    def broken(argv=None):
+        raise OSError(errno.EINVAL, "Invalid argument")
+    monkeypatch.setattr(cli, "_main", broken)
+    with pytest.raises(OSError):
+        cli.main(["status"])
