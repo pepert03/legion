@@ -871,6 +871,26 @@ def test_a_clone_whose_main_wont_come_commit_by_commit_takes_mains_snapshot(rela
     assert live.main_due(a) and not live.main_due(a)  # an hour between, and only when main moved
 
 
+def test_main_snapshot_retries_an_incremental_pack_cached_as_missing(relay, tmp_path):
+    from legion import transport  # noqa: F401 (installs the relay fetch hooks)
+    a, _ = clone(tmp_path, "ana#1")
+    b, _ = clone(tmp_path, "luis#1")
+    base = commit(a, "base.txt", "present only in the snapshot\n")
+    coordgit.git(a, "update-ref", coordgit.MAIN, base)
+    assert live.put_main(a)
+    tip = commit(a, "tip.txt", "published incrementally\n")
+
+    # The first fetch misses the tip. The relay then receives its incremental pack,
+    # and the snapshot provides the base it needs, but the miss is still cached.
+    assert not live.get_commit(b, tip, wait=0.01)
+    assert tip in live._missed(b) and not coordgit.has_commit(b, tip)
+    assert live.put_commit(a, tip, [base])
+    assert coordgit.update_main(b, tip, fetch=True)
+    assert coordgit.rev(b, coordgit.MAIN) == tip
+    assert git(b, "show", f"{tip}:base.txt") == "present only in the snapshot"
+    assert git(b, "show", f"{tip}:tip.txt") == "published incrementally"
+
+
 def test_relay_says_which_relays_answer_and_only_leaves_radicle(team, capsys, monkeypatch):
     from legion import cli
     b, luis = team("luis")
