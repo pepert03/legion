@@ -3,9 +3,11 @@
 import argparse
 import hashlib
 import json
+import errno
 import os
 import re
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -4256,6 +4258,44 @@ def recorded_json(args) -> int:
 
 
 def main(argv=None) -> int:
+    try:
+        code = _main(argv)
+        sys.stdout.flush()  # buffered writes fail here, not during interpreter shutdown
+        return code
+    except OSError as e:
+        if not stdout_closed(e):
+            raise
+        # Discard pending output so shutdown cannot repeat the same error.
+        try:
+            with open(os.devnull, "wb") as sink:
+                os.dup2(sink.fileno(), sys.stdout.fileno())
+        except OSError:
+            pass
+        return 1
+
+
+def stdout_closed(e: OSError) -> bool:
+    """Whether this error is stdout's reader having gone (`legion ... | head`): BrokenPipeError on POSIX; on
+    Windows a write to a pipe whose reader closed fails with EINVAL instead. An EINVAL from anything else is told
+    apart by writing one newline to stdout, when it is a pipe: a closed pipe refuses it (an empty write it
+    doesn't), an open one takes it, and the error goes on as it was."""
+    if isinstance(e, BrokenPipeError):
+        return True
+    if e.errno != errno.EINVAL:
+        return False
+    try:
+        fd = sys.stdout.fileno()
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            return False
+        os.write(fd, b"\n")
+    except OSError:
+        return True
+    except (ValueError, AttributeError):  # stdout replaced, or closed: nothing to tell
+        return False
+    return False
+
+
+def _main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
     args = parser().parse_args(argv)
