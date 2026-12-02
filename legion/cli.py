@@ -4256,6 +4256,20 @@ def recorded_json(args) -> int:
 
 
 def main(argv=None) -> int:
+    try:
+        try:
+            return _main(argv)
+        finally:
+            # Catch buffered writes here rather than during interpreter shutdown.
+            sys.stdout.flush()
+    except BrokenPipeError:
+        # Discard pending output so shutdown cannot repeat the same error.
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
+        return 1
+
+
+def _main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
     args = parser().parse_args(argv)
