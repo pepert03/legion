@@ -649,8 +649,9 @@ function layoutTree() {
   root.each((h) => {
     const n = h.data, r = (ring[h.depth] || 0) + (lane.get(h) || 0) * SET.lane;
     const a = h.x - Math.PI / 2 + (twist[h.depth] || 0);
-    n.tx = h.depth ? Math.cos(a) * r : 0;
-    n.ty = h.depth ? Math.sin(a) * r : 0;
+    // Link length scales the whole layout: every line is as long as the distance between the places of its ends.
+    n.tx = h.depth ? Math.cos(a) * r * SET.linkLen : 0;
+    n.ty = h.depth ? Math.sin(a) * r * SET.linkLen : 0;
   });
 }
 
@@ -1668,16 +1669,19 @@ function play() {
 }
 
 let Graph;
+let freeUntil = 0;  // until then the layout isn't calmed (see the calm force): a settings change takes effect at once
 
 // The forces, as the settings say (SET). Setting an accessor makes d3 read it again for every node and link.
 function setForces() {
-  Graph.d3Force("charge").strength((n) => SET.repel * (n.id === GOAL ? -120 : n.tree ? -6 : -20)).distanceMax(60 + 40 * SET.repel);
+  // A smaller layout (link length below 1) repels less, or the push between nodes would keep its lines long.
+  const k = SET.repel * Math.min(1, SET.linkLen);
+  Graph.d3Force("charge").strength((n) => k * (n.id === GOAL ? -120 : n.tree ? -6 : -20)).distanceMax(60 + 40 * SET.repel);
   Graph.d3Force("link")
-    .distance((l) => Math.max(12, SET.linkLen * Math.hypot((l.target.tx || 0) - (l.source.tx || 0), (l.target.ty || 0) - (l.source.ty || 0))))
+    .distance((l) => Math.max(1, Math.hypot((l.target.tx || 0) - (l.source.tx || 0), (l.target.ty || 0) - (l.source.ty || 0))))
     .strength((l) => (l.kind === "tree" ? SET.link : 0));
   Graph.d3Force("x").x((n) => n.tx || 0).strength(SET.pull);
   Graph.d3Force("y").y((n) => n.ty || 0).strength(SET.pull);
-  Graph.d3Force("collide").radius((n) => radius(n) + (n.tree ? 2.5 : 7) * Math.min(1, SET.size));
+  Graph.d3Force("collide").radius((n) => radius(n) + (n.tree ? 2.5 : 7) * Math.min(1, SET.size, SET.linkLen));
 }
 
 // The settings panel: a slider each, applied as it moves and kept in this browser (localStorage, when it can).
@@ -1686,7 +1690,7 @@ const SLIDERS = [
   ["pull", "Pull to its place", 0, 1, 0.01],
   ["repel", "Repel", 0, 6, 0.1],
   ["link", "Link force", 0, 1, 0.01],
-  ["linkLen", "Link length", 0.2, 3, 0.05],
+  ["linkLen", "Link length", 0.05, 3, 0.01],
   ["Layout"],
   ["twist", "Spiral", 0, 0.4, 0.005],
   ["spread", "Distance between levels", 0.2, 4, 0.05],
@@ -1709,6 +1713,7 @@ function buildSettings() {
       setForces();
       Graph.linkWidth(Graph.linkWidth()).linkVisibility(Graph.linkVisibility())
         .linkDirectionalArrowLength(Graph.linkDirectionalArrowLength());
+      freeUntil = performance.now() + 4000;
       Graph.d3ReheatSimulation();
     });
   };
@@ -1726,7 +1731,7 @@ function buildSettings() {
     outs[key] = h("output", {}, fmt(key));
     input.addEventListener("input", () => {
       SET[key] = Number(input.value); outs[key].textContent = fmt(key);
-      apply(["twist", "spread", "lane", "size"].includes(key));
+      apply(["twist", "spread", "lane", "size", "linkLen"].includes(key));
     });
     return h("label", {}, h("span", {}, label), outs[key], input);
   });
@@ -1796,7 +1801,7 @@ async function init() {
   // tick down to what alpha CALM would have added (they all scale with alpha): a change only reheats to CALM.
   const CALM = 0.1;
   Graph.d3Force("calm", (alpha) => {
-    if (alpha <= CALM) return;
+    if (alpha <= CALM || performance.now() < freeUntil) return;  // a settings change moves at full speed
     const k = CALM / alpha;
     for (const n of Graph.graphData().nodes) {
       if (n.pvx === undefined) continue;
