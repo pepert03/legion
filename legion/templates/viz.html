@@ -28,7 +28,8 @@
   /* Embedded in a page (?embed=1): the graph and its timeline, on the page's own paper. */
   .embed body { background: var(--paper); background-image: none; }
   .embed #graph { inset: 0 0 64px 0; }
-  .embed .title, .embed #openLog, .embed #openMap, .embed #openTree, .embed #mapView, .embed #notice { display: none !important; }
+  .embed .title, .embed #openLog, .embed #openMap, .embed #openTree, .embed #openSet, .embed #settings, .embed #mapView,
+  .embed #notice { display: none !important; }
   .caps { font-size: 10.5px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--ink3); }
 
   .title { position: fixed; top: 30px; left: 40px; pointer-events: none; }
@@ -137,6 +138,23 @@
   /* The research map: a goal's fronts as lanes, its rounds as columns, its findings as a ledger */
   .icon-btn.second { right: 80px; }
   .icon-btn.third { right: 124px; }
+  .icon-btn.fourth { right: 168px; }
+  /* The graph's settings: forces, layout and display, a slider each */
+  #settings { position: fixed; top: 76px; right: 40px; width: 300px; max-height: calc(100vh - 170px); overflow-y: auto;
+              background: var(--card); border: 1px solid var(--hair); border-radius: 4px; padding: 16px 20px 14px;
+              box-shadow: 0 18px 50px rgba(60, 50, 30, 0.12), 0 2px 6px rgba(60, 50, 30, 0.06); z-index: 5;
+              opacity: 0; transform: translateY(-6px); pointer-events: none; transition: opacity .22s ease, transform .22s ease; }
+  #settings.open { opacity: 1; transform: none; pointer-events: auto; }
+  #settings .caps { margin: 14px 0 6px; } #settings .caps:first-child { margin-top: 0; }
+  #settings label { display: grid; grid-template-columns: 1fr 44px; align-items: center; gap: 0 8px; font-size: 13.5px;
+                    color: var(--ink2); margin: 2px 0 6px; }
+  #settings label > span { font-style: italic; }
+  #settings label output { text-align: right; font-size: 12px; color: var(--ink3); font-variant-numeric: tabular-nums; }
+  #settings input[type=range] { grid-column: 1 / -1; width: 100%; margin: 2px 0 0; accent-color: var(--ink2); }
+  #settings label.check { grid-template-columns: auto 1fr; justify-content: start; }
+  #settings label.check input { margin: 0; accent-color: var(--ink2); }
+  #settings button { all: unset; cursor: pointer; font-style: italic; font-size: 13px; color: var(--ink3); margin-top: 8px; }
+  #settings button:hover { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
   #mapView { position: fixed; inset: 124px 0 64px 0; padding: 0 40px 10px; overflow: auto; display: none; }
   body.map #mapView { display: block; }
   body.map #graph { visibility: hidden; }
@@ -220,7 +238,8 @@
   .now .what { color: var(--ink2); font-size: 12.5px; line-height: 1.35; overflow-wrap: anywhere; margin-top: 2px; }
   .mv-empty { font-style: italic; color: var(--ink2); max-width: 620px; margin-top: 30px; line-height: 1.5; }
   @media (max-width: 980px) { .mv-body { grid-template-columns: 1fr; } .mv-head { grid-template-columns: 1fr; } }
-  @media (max-width: 640px) { #mapView { inset: 104px 0 64px 0; padding: 0 16px 10px; } .icon-btn.second { right: 58px; } .icon-btn.third { right: 80px; } }
+  @media (max-width: 640px) { #mapView { inset: 104px 0 64px 0; padding: 0 16px 10px; } .icon-btn.second { right: 58px; } .icon-btn.third { right: 80px; } .icon-btn.fourth { right: 102px; }
+                              #settings { right: 16px; width: calc(100vw - 32px); } }
 
   #time { position: fixed; left: 0; right: 0; bottom: 0; height: 64px; }
   #time svg { width: 100%; height: 100%; display: block; cursor: pointer; touch-action: none; }
@@ -262,6 +281,13 @@
     <path d="M5.4 9.2 8.6 5.8M5.4 10.8l3.2 3.4M11.6 5h2.8"/><path d="M11.4 14 15 6.4" stroke-dasharray="1.4 1.4"/>
   </svg>
 </button>
+<button class="icon-btn fourth" id="openSet" title="Graph settings: forces, layout, display" aria-label="Graph settings">
+  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round">
+    <path d="M3 5.5h6M13 5.5h4M3 10h2M9 10h8M3 14.5h8M15 14.5h2"/>
+    <circle cx="11" cy="5.5" r="1.7"/><circle cx="7" cy="10" r="1.7"/><circle cx="13" cy="14.5" r="1.7"/>
+  </svg>
+</button>
+<section id="settings" aria-label="Graph settings"></section>
 <section id="mapView"></section>
 <section id="pop" aria-live="polite"><button class="close" id="close" title="Close" aria-label="Close">×</button><div id="popBody"></div></section>
 <div id="time"><svg id="tl" aria-label="Timeline"></svg></div>
@@ -571,8 +597,16 @@ function drawTreeNode(n, ctx, scale) {
 // wide as what hangs from it, and each level a ring further out. The forces only pull towards it and keep the discs
 // apart. Left to the forces alone (charge, links and a pull to the node's ring), Erdős #902's 2,800 nodes, with
 // fifty rounds one after another, never untangled: branches crossed and the chains wound round the centre.
-const TWIST = 0.09;  // radians each level past the third turns more than the one inside it
-const LANE = 9, LANES = 14;  // a crowded level's lanes: how far apart, and at most how many
+// The graph's settings (the sliders button), kept in this browser: how the layout is drawn and how hard the forces
+// pull. twist: radians each level past the third turns more than the one inside it (the spiral); spread: how far
+// apart the levels are; lane: how far apart a crowded level's lanes are; pull: towards a node's place in the tree;
+// repel: how hard nodes push each other off; link, linkLen: how hard a tree link pulls, and how long it wants to be
+// against the layout's own length; size, line: discs and lines; deps, cites, arrows: which links show.
+const SET_DEFAULT = { twist: 0.09, spread: 1, lane: 9, pull: 0.3, repel: 1, link: 0.08, linkLen: 1, size: 1, line: 1,
+                      deps: true, cites: true, arrows: true };
+const SET = { ...SET_DEFAULT };
+try { Object.assign(SET, JSON.parse(localStorage.getItem("legion.graph") || "{}")); } catch { /* defaults */ }
+const LANES = 14;  // at most this many lanes on a crowded level
 function layoutTree() {
   const goal = nodes.get(GOAL);
   if (!goal) return;
@@ -598,22 +632,22 @@ function layoutTree() {
   // nodes take turns, by angle, on a few lanes close together, and the next level starts past the last lane.
   const ring = [0], lanes = [1];
   for (let d = 1, r = 0; d < count.length; d++) {
-    r += d === 1 ? 60 : d <= 3 ? 30 : 11;
+    r += (d === 1 ? 60 : d <= 3 ? 30 : 11) * SET.spread;
     ring[d] = r;
-    lanes[d] = Math.min(LANES, Math.max(1, Math.ceil((count[d] * 9) / (2 * Math.PI * r))));
-    r += (lanes[d] - 1) * LANE;
+    lanes[d] = Math.min(LANES, Math.max(1, Math.ceil((count[d] * 9 * SET.size) / (2 * Math.PI * r))));
+    r += (lanes[d] - 1) * SET.lane;
   }
   // Each ring turns a little more than the one inside it, the same for all of it (so no branch crosses another):
   // a long branch, fifty rounds one after another, curls round like a galaxy's arm instead of running off straight.
   const twist = [0];
-  for (let d = 1; d < count.length; d++) twist[d] = twist[d - 1] + (d <= 3 ? 0 : TWIST);
+  for (let d = 1; d < count.length; d++) twist[d] = twist[d - 1] + (d <= 3 ? 0 : SET.twist);
   d3.tree().size([2 * Math.PI, 1]).separation((a, b) => (a.parent === b.parent ? 1 : 2) / Math.max(1, a.depth))(root);
   const level = [];
   root.each((h) => { (level[h.depth] = level[h.depth] || []).push(h); });
   const lane = new Map();
   for (const hs of level) if (hs) hs.sort((a, b) => a.x - b.x).forEach((h, i) => lane.set(h, i % lanes[h.depth]));
   root.each((h) => {
-    const n = h.data, r = (ring[h.depth] || 0) + (lane.get(h) || 0) * LANE;
+    const n = h.data, r = (ring[h.depth] || 0) + (lane.get(h) || 0) * SET.lane;
     const a = h.x - Math.PI / 2 + (twist[h.depth] || 0);
     n.tx = h.depth ? Math.cos(a) * r : 0;
     n.ty = h.depth ? Math.sin(a) * r : 0;
@@ -621,7 +655,10 @@ function layoutTree() {
 }
 
 function radius(n) {
-  if (n.id === GOAL) return 17;
+  return n.id === GOAL ? 17 : baseRadius(n) * SET.size;
+}
+
+function baseRadius(n) {
   if (n.tree) return TREE_R[n.kind] + (n.kind === "finding" && n.status === "proved" ? 0.8 : 0);
   if (n.kind === "result") return 3.6;
   const base = { S: 6, M: 7.5, L: 9.5 }[n.size] || 7;
@@ -1487,6 +1524,7 @@ function renderPop() {
   }, 30);
 }
 function openPop(mode, id = null) {
+  $("settings").classList.remove("open"); $("openSet").classList.remove("on");
   popMode = mode; selected = id; $("pop").classList.add("open"); $("pop").scrollTop = 0;
   $("openLog").classList.toggle("on", mode === "log"); renderPop();
 }
@@ -1630,6 +1668,75 @@ function play() {
 }
 
 let Graph;
+
+// The forces, as the settings say (SET). Setting an accessor makes d3 read it again for every node and link.
+function setForces() {
+  Graph.d3Force("charge").strength((n) => SET.repel * (n.id === GOAL ? -120 : n.tree ? -6 : -20)).distanceMax(60 + 40 * SET.repel);
+  Graph.d3Force("link")
+    .distance((l) => Math.max(12, SET.linkLen * Math.hypot((l.target.tx || 0) - (l.source.tx || 0), (l.target.ty || 0) - (l.source.ty || 0))))
+    .strength((l) => (l.kind === "tree" ? SET.link : 0));
+  Graph.d3Force("x").x((n) => n.tx || 0).strength(SET.pull);
+  Graph.d3Force("y").y((n) => n.ty || 0).strength(SET.pull);
+  Graph.d3Force("collide").radius((n) => radius(n) + (n.tree ? 2.5 : 7) * Math.min(1, SET.size));
+}
+
+// The settings panel: a slider each, applied as it moves and kept in this browser (localStorage, when it can).
+const SLIDERS = [
+  ["Forces"],
+  ["pull", "Pull to its place", 0, 1, 0.01],
+  ["repel", "Repel", 0, 6, 0.1],
+  ["link", "Link force", 0, 1, 0.01],
+  ["linkLen", "Link length", 0.2, 3, 0.05],
+  ["Layout"],
+  ["twist", "Spiral", 0, 0.4, 0.005],
+  ["spread", "Distance between levels", 0.2, 4, 0.05],
+  ["lane", "Lane gap", 2, 30, 1],
+  ["Display"],
+  ["size", "Node size", 0.3, 3, 0.05],
+  ["line", "Line thickness", 0, 4, 0.05],
+  ["deps", "Dependencies"], ["cites", "Citations"], ["arrows", "Arrows"],
+];
+function buildSettings() {
+  const box = $("settings"), outs = {};
+  const save = () => { try { localStorage.setItem("legion.graph", JSON.stringify(SET)); } catch { /* not kept */ } };
+  let pending = null;
+  const apply = (relayout) => {
+    save();
+    cancelAnimationFrame(pending);
+    pending = requestAnimationFrame(() => {
+      if (!Graph) return;
+      if (relayout) layoutTree();
+      setForces();
+      Graph.linkWidth(Graph.linkWidth()).linkVisibility(Graph.linkVisibility())
+        .linkDirectionalArrowLength(Graph.linkDirectionalArrowLength());
+      Graph.d3ReheatSimulation();
+    });
+  };
+  const fmt = (k) => (Number.isInteger(SET[k]) ? String(SET[k]) : SET[k].toFixed(SET[k] < 1 ? 2 : 1));
+  const rows = SLIDERS.map(([key, label, lo, hi, step]) => {
+    if (!label) return h("div", { class: "caps" }, key);
+    if (lo === undefined) {
+      const input = h("input", { type: "checkbox" });
+      input.checked = !!SET[key];
+      input.addEventListener("change", () => { SET[key] = input.checked; apply(false); });
+      return h("label", { class: "check" }, input, h("span", {}, label));
+    }
+    const input = h("input", { type: "range", min: lo, max: hi, step });
+    input.value = SET[key];
+    outs[key] = h("output", {}, fmt(key));
+    input.addEventListener("input", () => {
+      SET[key] = Number(input.value); outs[key].textContent = fmt(key);
+      apply(["twist", "spread", "lane", "size"].includes(key));
+    });
+    return h("label", {}, h("span", {}, label), outs[key], input);
+  });
+  const reset = h("button", { type: "button" }, "Reset to defaults");
+  reset.addEventListener("click", () => {
+    Object.assign(SET, SET_DEFAULT); save(); box.replaceChildren(); buildSettings(); apply(true);
+  });
+  box.replaceChildren(...rows, reset);
+}
+
 async function init() {
   if (typeof ForceGraph === "undefined" || typeof d3 === "undefined") {
     $("notice").style.display = "block";
@@ -1651,13 +1758,14 @@ async function init() {
       if (l.kind === "cite") return hot ? rgba(P.sketched, 0.85) : rgba(P.sketched, hover ? 0.05 : 0.32);
       return hot ? rgba(P.ink, 0.6) : rgba(P.ink, hover ? 0.06 : l.kind === "dep" ? 0.22 : 0.2);
     })
-    .linkWidth((l) => (l.kind === "tree" ? (l.target.tree ? 0.45 : 0.7) : 0.5))
+    .linkWidth((l) => SET.line * (l.kind === "tree" ? (l.target.tree ? 0.45 : 0.7) : 0.5))
+    .linkVisibility((l) => (l.kind === "dep" ? SET.deps : l.kind === "cite" ? SET.cites : SET.line > 0))
     .linkLineDash((l) => (l.kind === "dep" ? [1.5, 2.5] : l.kind === "cite" ? [2, 2] : null))
     .linkDirectionalParticles((l) => (l.kind === "tree" && ACTIVE.has(l.target.status) ? 2 : 0))
     .linkDirectionalParticleWidth(1.6)
     .linkDirectionalParticleSpeed(0.004)
     .linkDirectionalParticleColor((l) => P[l.target.status] || P.claimed)
-    .linkDirectionalArrowLength((l) => (l.kind === "dep" ? 2.5 : l.kind === "cite" ? 2 : 0))
+    .linkDirectionalArrowLength((l) => (!SET.arrows ? 0 : l.kind === "dep" ? 2.5 : l.kind === "cite" ? 2 : 0))
     .linkDirectionalArrowRelPos(0.9)
     .linkDirectionalArrowColor((l) => (l.kind === "cite" ? rgba(P.sketched, 0.6) : rgba(P.ink, 0.35)))
     .onRenderFramePost(drawAgents)
@@ -1673,12 +1781,10 @@ async function init() {
     .onBackgroundClick((ev) => { const ag = pickAgent(ev); ag ? openPop("item", ag) : closePop(); });
   // Each node is pulled to its place in the radial tree (layoutTree); charge and links only nudge it, the links
   // that aren't the tree's (dependencies, citations) hardly at all: they are drawn, not followed.
-  Graph.d3Force("charge").strength((n) => (n.id === GOAL ? -120 : n.tree ? -6 : -20)).distanceMax(60);
-  Graph.d3Force("link").distance((l) => Math.max(12, Math.hypot((l.target.tx || 0) - (l.source.tx || 0), (l.target.ty || 0) - (l.source.ty || 0))))
-    .strength((l) => (l.kind === "tree" ? 0.08 : 0));
-  Graph.d3Force("x", d3.forceX((n) => n.tx || 0).strength(0.3));
-  Graph.d3Force("y", d3.forceY((n) => n.ty || 0).strength(0.3));
-  Graph.d3Force("collide", d3.forceCollide((n) => radius(n) + (n.tree ? 2.5 : 7)));
+  Graph.d3Force("x", d3.forceX());
+  Graph.d3Force("y", d3.forceY());
+  Graph.d3Force("collide", d3.forceCollide());
+  setForces();
   Graph.d3Force("center", null);
   // The main node always comes back to the centre: a spring, not a pin, so dragging it away is undone smoothly.
   Graph.d3Force("home", () => {
@@ -1766,9 +1872,15 @@ async function init() {
     try { localStorage.setItem("legion.tree", showTree ? "1" : "0"); } catch { /* not kept */ }
     if (data) { applySnapshot(data); if (!userMoved) setTimeout(() => fit(700), 900); }
   });
+  buildSettings();
+  $("openSet").addEventListener("click", () => {
+    const open = !$("settings").classList.contains("open");
+    if (open) closePop();
+    $("settings").classList.toggle("open", open); $("openSet").classList.toggle("on", open);
+  });
   $("close").addEventListener("click", closePop);
   addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape") closePop();
+    if (ev.key === "Escape") { closePop(); $("settings").classList.remove("open"); $("openSet").classList.remove("on"); }
     if (ev.key === " " && ev.target === document.body) { ev.preventDefault(); play(); }
     if (data && (ev.key === "ArrowLeft" || ev.key === "ArrowRight")) seek((data.live ? data.total : data.index) + (ev.key === "ArrowLeft" ? -1 : 1));
   });
