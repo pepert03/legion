@@ -139,6 +139,8 @@
   .icon-btn.second { right: 80px; }
   .icon-btn.third { right: 124px; }
   .icon-btn.fourth { right: 168px; }
+  /* Without the research tree the graph is laid out as it always was: no settings for it. */
+  body.simple #openSet, body.simple #settings { display: none !important; }
   /* The graph's settings: forces, layout and display, a slider each */
   #settings { position: fixed; top: 76px; right: 40px; width: 300px; max-height: calc(100vh - 170px); overflow-y: auto;
               background: var(--card); border: 1px solid var(--hair); border-radius: 4px; padding: 16px 20px 14px;
@@ -605,6 +607,10 @@ function drawTreeNode(n, ctx, scale) {
 const SET_DEFAULT = { twist: 0.09, spread: 1, lane: 9, pull: 0.3, repel: 1, link: 0.08, linkLen: 1, size: 1, line: 1,
                       deps: true, cites: true, arrows: true };
 const SET = { ...SET_DEFAULT };
+// Without the research tree (the simple view, tasks alone) the graph is laid out as it was before the tree's
+// layout and its settings: forces only, each task pulled to the ring of its depth. The settings don't touch it.
+const ringOf = (d) => 70 + 44 * Math.min(d, 3) + 10 * Math.max(0, d - 3);
+const set = () => (showTree ? SET : SET_DEFAULT);
 try { Object.assign(SET, JSON.parse(localStorage.getItem("legion.graph") || "{}")); } catch { /* defaults */ }
 const LANES = 14;  // at most this many lanes on a crowded level
 function layoutTree() {
@@ -656,7 +662,7 @@ function layoutTree() {
 }
 
 function radius(n) {
-  return n.id === GOAL ? 17 : baseRadius(n) * SET.size;
+  return n.id === GOAL ? 17 : baseRadius(n) * set().size;
 }
 
 function baseRadius(n) {
@@ -707,8 +713,18 @@ function applySnapshot(d) {
   for (const id of [...nodes.keys()]) if (!want.has(id)) { nodes.delete(id); structural = true; }
   // The new ones start at their place in the tree. Started all in the middle, two thousand of them blew the layout
   // apart for half a minute.
-  layoutTree();
-  for (const n of fresh) { n.x = (n.tx || 0) + (Math.random() - 0.5) * 4; n.y = (n.ty || 0) + (Math.random() - 0.5) * 4; }
+  if (showTree) {
+    layoutTree();
+    for (const n of fresh) { n.x = (n.tx || 0) + (Math.random() - 0.5) * 4; n.y = (n.ty || 0) + (Math.random() - 0.5) * 4; }
+  } else {
+    // Without the tree: on their ring, beside what they hang from (the shallower first).
+    fresh.sort((a, b) => a.depth - b.depth);
+    for (const n of fresh) {
+      const p = nodes.get(n.parent) || goal, ring = ringOf(Math.max(n.depth, 0));
+      const ang = (p.x || p.y ? Math.atan2(p.y, p.x) : Math.random() * Math.PI * 2) + (Math.random() - 0.5) * 0.25;
+      n.x = Math.cos(ang) * ring; n.y = Math.sin(ang) * ring;
+    }
+  }
 
   const cites = showTree && d.tree ? d.tree.cites : [];
   const sig = [...d.tasks.map((t) => `${t.id}<${nodes.get(t.id).parent || ""}<${t.deps.join(",")}`),
@@ -1673,6 +1689,19 @@ let freeUntil = 0;  // until then the layout isn't calmed (see the calm force): 
 
 // The forces, as the settings say (SET). Setting an accessor makes d3 read it again for every node and link.
 function setForces() {
+  document.body.classList.toggle("simple", !showTree);
+  if (!showTree) {
+    // The simple view: the forces it always had.
+    Graph.d3Force("charge").strength((n) => (n.id === GOAL ? -380 : n.tree ? -10 : -85 - (n.children || 0) * 22)).distanceMax(400);
+    Graph.d3Force("link").distance((l) => (l.kind === "dep" ? 60 : l.kind === "cite" ? 70 : l.source.id === GOAL ? 64 : l.target.tree ? 16 : 30))
+      .strength((l) => (l.kind === "dep" ? 0.04 : l.kind === "cite" ? 0.01 : 0.6));
+    Graph.d3Force("radial", d3.forceRadial((n) => (n.id === GOAL ? 0 : ringOf(n.depth)), 0, 0).strength((n) => (n.tree ? 0.14 : 0.18)));
+    Graph.d3Force("x").strength(0);
+    Graph.d3Force("y").strength(0);
+    Graph.d3Force("collide").radius((n) => radius(n) + (n.tree ? 2.5 : 7));
+    return;
+  }
+  Graph.d3Force("radial", null);
   // A smaller layout (link length below 1) repels less, or the push between nodes would keep its lines long.
   const k = SET.repel * Math.min(1, SET.linkLen);
   Graph.d3Force("charge").strength((n) => k * (n.id === GOAL ? -120 : n.tree ? -6 : -20)).distanceMax(60 + 40 * SET.repel);
@@ -1763,14 +1792,14 @@ async function init() {
       if (l.kind === "cite") return hot ? rgba(P.sketched, 0.85) : rgba(P.sketched, hover ? 0.05 : 0.32);
       return hot ? rgba(P.ink, 0.6) : rgba(P.ink, hover ? 0.06 : l.kind === "dep" ? 0.22 : 0.2);
     })
-    .linkWidth((l) => SET.line * (l.kind === "tree" ? (l.target.tree ? 0.45 : 0.7) : 0.5))
-    .linkVisibility((l) => (l.kind === "dep" ? SET.deps : l.kind === "cite" ? SET.cites : SET.line > 0))
+    .linkWidth((l) => set().line * (l.kind === "tree" ? (l.target.tree ? 0.45 : 0.7) : 0.5))
+    .linkVisibility((l) => (l.kind === "dep" ? set().deps : l.kind === "cite" ? set().cites : set().line > 0))
     .linkLineDash((l) => (l.kind === "dep" ? [1.5, 2.5] : l.kind === "cite" ? [2, 2] : null))
     .linkDirectionalParticles((l) => (l.kind === "tree" && ACTIVE.has(l.target.status) ? 2 : 0))
     .linkDirectionalParticleWidth(1.6)
     .linkDirectionalParticleSpeed(0.004)
     .linkDirectionalParticleColor((l) => P[l.target.status] || P.claimed)
-    .linkDirectionalArrowLength((l) => (!SET.arrows ? 0 : l.kind === "dep" ? 2.5 : l.kind === "cite" ? 2 : 0))
+    .linkDirectionalArrowLength((l) => (!set().arrows ? 0 : l.kind === "dep" ? 2.5 : l.kind === "cite" ? 2 : 0))
     .linkDirectionalArrowRelPos(0.9)
     .linkDirectionalArrowColor((l) => (l.kind === "cite" ? rgba(P.sketched, 0.6) : rgba(P.ink, 0.35)))
     .onRenderFramePost(drawAgents)
@@ -1875,6 +1904,10 @@ async function init() {
   $("openTree").addEventListener("click", () => {
     showTree = !showTree; $("openTree").classList.toggle("on", showTree);
     try { localStorage.setItem("legion.tree", showTree ? "1" : "0"); } catch { /* not kept */ }
+    if (!showTree) { $("settings").classList.remove("open"); $("openSet").classList.remove("on"); }
+    setForces();
+    Graph.linkWidth(Graph.linkWidth()).linkVisibility(Graph.linkVisibility())
+      .linkDirectionalArrowLength(Graph.linkDirectionalArrowLength());
     if (data) { applySnapshot(data); if (!userMoved) setTimeout(() => fit(700), 900); }
   });
   buildSettings();
