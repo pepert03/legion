@@ -572,6 +572,7 @@ function drawTreeNode(n, ctx, scale) {
 // apart. Left to the forces alone (charge, links and a pull to the node's ring), Erdős #902's 2,800 nodes, with
 // fifty rounds one after another, never untangled: branches crossed and the chains wound round the centre.
 const TWIST = 0.09;  // radians each level past the third turns more than the one inside it
+const LANE = 9, LANES = 14;  // a crowded level's lanes: how far apart, and at most how many
 function layoutTree() {
   const goal = nodes.get(GOAL);
   if (!goal) return;
@@ -592,18 +593,28 @@ function layoutTree() {
   // Each level's ring: far enough out that what sits on it fits round it, a disc and a gap each.
   const count = [];
   root.each((h) => { count[h.depth] = (count[h.depth] || 0) + 1; });
-  const ring = [0];
+  // Each level's ring sits a short step outside the last. A level with more than fits round it (eight hundred
+  // tasks under the project) doesn't push its ring out, which drew lines from the centre to a circle far away: its
+  // nodes take turns, by angle, on a few lanes close together, and the next level starts past the last lane.
+  const ring = [0], lanes = [1];
   for (let d = 1, r = 0; d < count.length; d++) {
-    r = Math.max(r + (d === 1 ? 70 : d <= 3 ? 34 : 11), (count[d] * 9) / (2 * Math.PI));
+    r += d === 1 ? 60 : d <= 3 ? 30 : 11;
     ring[d] = r;
+    lanes[d] = Math.min(LANES, Math.max(1, Math.ceil((count[d] * 9) / (2 * Math.PI * r))));
+    r += (lanes[d] - 1) * LANE;
   }
   // Each ring turns a little more than the one inside it, the same for all of it (so no branch crosses another):
   // a long branch, fifty rounds one after another, curls round like a galaxy's arm instead of running off straight.
   const twist = [0];
   for (let d = 1; d < count.length; d++) twist[d] = twist[d - 1] + (d <= 3 ? 0 : TWIST);
   d3.tree().size([2 * Math.PI, 1]).separation((a, b) => (a.parent === b.parent ? 1 : 2) / Math.max(1, a.depth))(root);
+  const level = [];
+  root.each((h) => { (level[h.depth] = level[h.depth] || []).push(h); });
+  const lane = new Map();
+  for (const hs of level) if (hs) hs.sort((a, b) => a.x - b.x).forEach((h, i) => lane.set(h, i % lanes[h.depth]));
   root.each((h) => {
-    const n = h.data, r = ring[h.depth] || 0, a = h.x - Math.PI / 2 + (twist[h.depth] || 0);
+    const n = h.data, r = (ring[h.depth] || 0) + (lane.get(h) || 0) * LANE;
+    const a = h.x - Math.PI / 2 + (twist[h.depth] || 0);
     n.tx = h.depth ? Math.cos(a) * r : 0;
     n.ty = h.depth ? Math.sin(a) * r : 0;
   });
