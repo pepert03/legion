@@ -271,3 +271,134 @@ def test_a_task_shows_its_ideas_and_the_hub_its_playbook():
     assert [(i["text"], i["elo"], i["status"]) for i in t["ideas"]] == [("Count triples", 1200, "open")]
     hub = viz.hub(evs, None)
     assert hub["playbook"]["text"] == "## Dead ends" and hub["chat"][-1]["type"] == "idea.proposed"
+
+
+def test_the_research_grows_as_a_tree_its_rounds_one_after_another_and_what_rests_on_what():
+    from legion import state as S
+    from test_research import BEA, CEL, goal, propose, round_of
+    log, tid = goal()
+    l1 = round_of(log, tid, "sat", 1)
+    f1 = log.add(CEL, "finding.stated", task=tid, line=l1, cid="C-1", statement="f(4) >= 50", status="proved",
+                 next="the same LP for n = 5")
+    l2 = round_of(log, tid, "lp", 2)
+    f2 = log.add(CEL, "finding.stated", task=tid, line=l2, cid="C-2", status="partial",
+                 statement=f"f(5) >= 90, by the LP of [{f1['id'][:8]}] on 5-sets")
+    out = log.add(CEL, "finding.stated", task=tid, front="paley", statement="Paley 47 has no S4.",
+                  status="dead end", **{"from": [f2["id"]]})
+    lone = log.add(CEL, "finding.stated", task=tid, front="paley", statement="Paley 43 neither.", status="dead end")
+    prop = propose(log, BEA, tid, "census", "Count them", "zeta eta theta iota kappa", **{"from": [f2["id"]]})
+    st = log.state()
+    assert not st.ignored
+    snap = viz.snapshot(sorted(log.events, key=S.event_key), None)
+    tree, tasks = {n["id"]: n for n in snap["tree"]["nodes"]}, {t["id"]: t for t in snap["tasks"]}
+    r1, r2 = f"R|{tid}|r1", f"R|{tid}|r2"
+    assert tree[r1]["parent"] == tid and tree[r2]["parent"] == r1  # each round goes on from the one before
+    assert tree[r2]["depth"] == tree[r1]["depth"] + 1 == tasks[tid]["depth"] + 2
+    synth1 = next(t.id for t in st.tasks.values() if t.attack.get("round") == "r1" and t.attack["role"] == "synthesis")
+    assert {"from": r2, "to": synth1, "kind": "after"} in snap["tree"]["cites"]  # from what that one concluded
+    assert tasks[l1]["up"] == r1 and tasks[l2]["up"] == r2 and tasks[l1]["parent"] == tid  # "parent": as before
+    check1 = next(t.id for t in st.tasks.values() if t.attack.get("round") == "r1" and t.attack["role"] == "check")
+    assert tasks[check1]["up"] == l1 and tasks[synth1]["up"] == r1  # a line's check under it, a synthesis under its round
+    assert tree[f"F|{f1['id']}"]["parent"] == l1 and tree[f"F|{f2['id']}"]["parent"] == l2  # found on its line
+    assert {"from": f"F|{f2['id']}", "to": f"F|{f1['id']}", "kind": "names"} in snap["tree"]["cites"]
+    assert tree[f"F|{out['id']}"]["parent"] == f"F|{f2['id']}"  # outside the rounds: under what it rests on
+    assert tree[f"F|{lone['id']}"]["parent"] == f"P|{tid}|paley"  # resting on nothing: under its front
+    assert tree[f"P|{tid}|paley"]["parent"] == tid
+    assert tree[f"L|{prop['id']}"]["parent"] == f"F|{f2['id']}" and tree[f"L|{prop['id']}"]["kind"] == "proposal"
+    assert tree[f"N|{f1['id']}"]["parent"] == f"F|{f1['id']}" and tree[f"N|{f1['id']}"]["label"] == "the same LP for n = 5"
+    assert tree[f"F|{out['id']}"]["status"] == "dead end" and tree[f"F|{f1['id']}"]["state"] == "unchecked"
+    # The window of each, in full, when it's opened.
+    now = snap["ts"]
+    got = viz.node(st, f"F|{f2['id']}", now)
+    assert got["statement"].startswith("f(5) >= 90") and [x["id"] for x in got["names"]] == [f1["id"]]
+    assert [x["id"] for x in got["built_on_by"]] == [out["id"]] and got["line_id"] == l2
+    assert viz.node(st, r2, now)["round"] == "r2" and viz.node(st, f"L|{prop['id']}", now)["title"] == "Count them"
+    assert [x["id"] for x in viz.node(st, f"P|{tid}|paley", now)["findings"]] == [out["id"], lone["id"]]
+    assert viz.node(st, l1, now)["body"] and viz.node(st, "R|nothing|r9", now) is None
+    assert "body" not in tasks[l1] and tasks[l1]["has_body"]  # the state carries no task's whole text
+
+
+def test_the_page_gets_each_change_once_compressed_and_the_long_parts_when_it_asks(tmp_path, monkeypatch):
+    import gzip
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    evs, tid = project_events()
+    for ev in evs[:2]:
+        coordgit.append(tmp_path, BOSS, ev)
+    monkeypatch.setattr(viz, "ZIP_FROM", 10)
+    source = viz.Source(tmp_path, 3600, fetch=False)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), viz.make_handler(source))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+
+    def get(path, zipped=False):
+        r = urllib.request.urlopen(urllib.request.Request(base + path, headers={"Accept-Encoding": "gzip"} if zipped else {}))
+        raw = r.read()
+        return r.status, r.headers.get("Content-Encoding"), json.loads(gzip.decompress(raw) if r.headers.get("Content-Encoding") else raw) if raw else None
+    try:
+        code, enc, state = get("/state.json", zipped=True)
+        assert code == 200 and enc == "gzip" and state["total"] == 2 and "version" in state
+        assert get("/state.json")[1] is None  # a client that doesn't take gzip gets it plain
+        assert get(f"/state.json?v={state['version']}")[0] == 204  # nothing new: nothing sent
+        assert get(f"/node.json?id={tid}")[2]["key"] == "a" and get("/map.json")[2]["maps"] == []
+        code, _, first = get("/timeline.json")
+        assert first["reset"] and [m["type"] for m in first["marks"]] == ["project.init", "task.created"]
+        coordgit.append(tmp_path, ANA, evs[2])
+        source.refresh()
+        assert get(f"/state.json?v={state['version']}")[0] == 200
+        _, _, more = get(f"/timeline.json?since={first['marks'][-1]['i']}&base={first['base']}")
+        assert not more["reset"] and [m["type"] for m in more["marks"]] == ["task.claimed"]  # only what's new
+        assert get("/timeline.json?since=3&base=-1")[2]["reset"]  # a page of another reading gets them all again
+        assert get("/state.json?upto=2")[2]["tasks"][0]["status"] == "open"  # and the past is still there
+        assert get(f"/history.json?node={tid}&upto=2")[2] == [] and get(f"/history.json?node={tid}")[2][0]["text"] == "claims a"
+    finally:
+        server.shutdown()
+
+
+def test_the_state_s_indexes_grow_with_it():
+    """patches_for and attempts_on used to look at every patch and report for each task: in Erdős #902 a snapshot
+    spent 9 of its 14 seconds there. Their indexes are kept as the state grows, extended by an event or rebuilt."""
+    import pickle
+    from legion import state as S
+    evs, tid = project_events()
+    evs += [E.create(ANA, "patch.submitted", 4, task=tid, commit="c" * 40, branch="legion/x"),
+            E.create(ANA, "attempt.reported", 5, task=tid, outcome="failure", notes="no")]
+    st = S.build(evs[:3])
+    assert st.patches_for(tid) == [] and st.attempts_on(tid) == []
+    S.extend(st, evs[3:4])
+    assert [p.task for p in st.patches_for(tid)] == [tid]
+    S.extend(st, evs[4:])
+    assert [a["outcome"] for a in st.attempts_on(tid)] == ["failure"]
+    again = pickle.loads(pickle.dumps(st))  # kept between commands without its indexes, which come back
+    assert [p.task for p in again.patches_for(tid)] == [tid] and len(again.attempts_on(tid)) == 1
+
+
+def test_the_viewer_reads_only_the_coords_no_other_contains_and_of_those_only_what_the_newest_lacks(tmp_path, monkeypatch):
+    """Erdős #902's viewer listed every one of 95 coords whole, 57,000 files each: 55 s to start. 60 of them were
+    merged into another, with nothing to show the other hasn't."""
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    git = lambda *a: subprocess.run(["git", *a], cwd=tmp_path, check=True, capture_output=True).stdout.decode().strip()  # noqa: E731
+    evs, tid = project_events()
+    for ev in evs[:2]:
+        coordgit.append(tmp_path, BOSS, ev)
+    a = git("rev-parse", coordgit.REF)
+    coordgit.append(tmp_path, ANA, evs[2])
+    b = git("rev-parse", coordgit.REF)                      # a, and the claim
+    git("update-ref", coordgit.REF, a)
+    other = E.create(BOSS, "task.created", 3, key="b", title="B", zone=["b.py"], accept="true")
+    coordgit.append(tmp_path, BOSS, other)                  # a, and task b: our coord, apart from b
+    for peer, commit in (("bob", b), ("old", a)):           # old: contained in both, nothing of its own
+        git("config", "--add", "legion.peer", peer)
+        git("update-ref", f"{coordgit.PEERS}{peer}/coord", commit)
+    reads = []
+    for name in ("read_pairs", "blob_pairs"):
+        real = getattr(coordgit, name)
+        monkeypatch.setattr(coordgit, name, lambda *x, real=real, name=name: reads.append(name) or real(*x))
+    memo = {}
+    got = coordgit.view_pairs(tmp_path, fetch=False, memo=memo)
+    assert sorted(ev["id"] for _, ev in got) == sorted(ev["id"] for ev in [*evs, other])  # each event once
+    assert len(memo[" independent"][1]) == 2 and a not in memo[" independent"][1]
+    whole = ["read_pairs", "blob_pairs"]  # read_pairs reads its blobs with blob_pairs
+    assert reads == [*whole, "blob_pairs"]  # the newest whole, of the other one only what it adds
+    reads.clear()
+    assert len(coordgit.view_pairs(tmp_path, fetch=False, memo=memo)) == 4 and reads == []  # nothing moved
+    assert len(coordgit.view_pairs(tmp_path, fetch=False, memo={})) == 4 and reads == [*whole, "blob_pairs"]
