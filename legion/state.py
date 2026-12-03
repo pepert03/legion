@@ -557,6 +557,29 @@ class State:
         self.policy: dict = dict(POLICY)
         self.integrator_names: dict[str, str] = {}
 
+    def __getstate__(self) -> dict:  # the indexes are rebuilt on demand: not pickled with the state
+        return {k: v for k, v in self.__dict__.items() if k != "_groups"}
+
+    def _grouped(self, name: str, items, key) -> dict:
+        """`items` (a list or a dict that only ever grows: patches, attempts) grouped by `key`, kept and brought up
+        to date with what was added since. Scanning all of them for each task made the viewer's snapshot of Erdős
+        #902 (900 tasks, 8,000 attempts) take most of its 14 s."""
+        idx = self.__dict__.setdefault("_groups", {})
+        n, got = len(items), idx.get(name)
+        if got is None or got[0] > n:
+            got = (0, defaultdict(list))
+        if got[0] < n:
+            from itertools import islice
+            for x in islice(items.values() if isinstance(items, dict) else items, got[0], None):
+                got[1][key(x)].append(x)
+            got = (n, got[1])
+        idx[name] = got
+        return got[1]
+
+    def attempts_on(self, tid: str) -> list[dict]:
+        """The attempts reported on a task, in order."""
+        return self._grouped("attempts", self.attempts, lambda a: a.get("task")).get(tid, [])
+
     # --- queries -----------------------------------------------------------
 
     @property
@@ -1117,7 +1140,7 @@ class State:
         version), that this agent may write: the one most behind first."""
         def behind(t):
             last = self.brief(t.id)["lamport"] if self.brief(t.id) else 0
-            return sum(a.get("task") == t.id and a["lamport"] > last for a in self.attempts)
+            return sum(a["lamport"] > last for a in self.attempts_on(t.id))
         want = [t for t in self.tasks.values() if t.kind == "task" and not t.cancelled and not self.done(t.id)
                 and behind(t) >= 3 and (self.took_part(t.id, author, now) or self.trusted(author))]
         return max(want, key=lambda t: (behind(t), -t.lamport), default=None)
@@ -1923,7 +1946,7 @@ class State:
         """Works on the task now, or did: claimed it, reported on it, sent or verified a patch, proposed a sketch
         or a path. They are the ones with something to say about it."""
         return (self.works_on(tid, author, now) or any(c.author == author for c in self.claims[tid])
-                or any(a.get("task") == tid and a["author"] == author for a in self.attempts)
+                or any(a["author"] == author for a in self.attempts_on(tid))
                 or any(p.author == author for p in self.patches_for(tid))
                 or any(v["author"] == author for p in self.patches_for(tid) for v in self.verifications.get(p.id, ()))
                 or any(k.author == author for k in self.sketches.values() if k.task == tid)
@@ -1981,7 +2004,7 @@ class State:
         return any(c.author == author for c in self.claimants(tid, now))
 
     def patches_for(self, tid: str, verdict: str | None = "any") -> list[Patch]:
-        ps = [p for p in self.patches.values() if p.task == tid]
+        ps = self._grouped("patches", self.patches, lambda p: p.task).get(tid, [])
         if verdict != "any":
             ps = [p for p in ps if p.verdict == verdict]
         return sorted(ps, key=lambda p: (p.lamport, p.id))
@@ -2015,8 +2038,8 @@ class State:
             gains = ([(p.lamport, 1, p.author) for p in self.patches_for(tid, "accepted")]
                      + [(k.lamport, 1, k.author) for k in self.sketches.values() if k.task == tid
                         and k.verdict == "accepted"])
-            tries = ([(a["lamport"], 0, a["author"]) for a in self.attempts if a.get("task") == tid
-                      and (competitive or a.get("outcome") == "failure")]
+            tries = ([(a["lamport"], 0, a["author"]) for a in self.attempts_on(tid)
+                      if competitive or a.get("outcome") == "failure"]
                      + [(p.lamport, 0, p.author) for p in self.patches_for(tid) if p.verdict != "accepted"])
             count, improved = defaultdict(int), False
             for lamport, gain, author in sorted(gains + tries):
@@ -2091,7 +2114,7 @@ class State:
         """How many times this agent tried the task since it last advanced, in this round: reports, patches,
         released claims."""
         since = max(self.last_progress(tid), self.round_start(tid))
-        return (sum(1 for a in self.attempts if a.get("task") == tid and a["author"] == author and a["lamport"] > since)
+        return (sum(1 for a in self.attempts_on(tid) if a["author"] == author and a["lamport"] > since)
                 + sum(1 for p in self.patches_for(tid) if p.author == author and p.lamport > since)
                 + sum(1 for c in self.claims[tid] if c.author == author and c.released and c.lamport > since))
 
@@ -2109,7 +2132,7 @@ class State:
         task = self.tasks[tid]
         progress = max([task.lamport] + [p.lamport for p in self.patches_for(tid, "accepted")]
                        + [k.lamport for k in self.sketches.values() if k.task == tid and k.verdict == "accepted"])
-        fails = [a for a in self.attempts if a.get("task") == tid and a.get("outcome") == "failure"]
+        fails = [a for a in self.attempts_on(tid) if a.get("outcome") == "failure"]
         return (sum(1 for a in fails if a["lamport"] > progress)
                 + sum(1 for p in self.patches_for(tid, "rejected") if p.lamport > progress)
                 + sum(1 for k in self.sketches_for(tid) if k.outcome == "failed" and k.lamport >= progress))

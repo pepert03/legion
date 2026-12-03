@@ -240,17 +240,29 @@ def _stores(repo) -> tuple[_Store, _Store]:
     return events, verified
 
 
+def _is_sha(ref: str) -> bool:
+    return len(ref) in (40, 64) and all(ch in "0123456789abcdef" for ch in ref)
+
+
 def read_pairs(repo, ref: str = REF) -> list[tuple[str, dict]]:
     """(blob id, event) for every event on `ref`, reading only the files the cache hasn't seen."""
-    files = list_files(repo, rev(repo, ref))
-    if not files:
+    # A commit is itself: no rev-parse (a git process, a fifth of a second on Windows, once per coord the viewer
+    # read).
+    files = list_files(repo, ref if _is_sha(ref) else rev(repo, ref))
+    return blob_pairs(repo, files.values())
+
+
+def blob_pairs(repo, blobs) -> list[tuple[str, dict]]:
+    """(blob id, event) for these blobs of the log, reading only those the cache hasn't seen."""
+    blobs = list(blobs)
+    if not blobs:
         return []
     store, _ = _stores(repo)
     events = store.refresh()
-    missing = [b for b in set(files.values()) if b not in events]
+    missing = [b for b in set(blobs) if b not in events]
     if missing:
         store.add(read_blobs(repo, missing))
-    return [(b, events[b]) for b in files.values() if events.get(b) is not None]
+    return [(b, events[b]) for b in blobs if events.get(b) is not None]
 
 
 def read_events(repo, ref: str = REF) -> list[dict]:
@@ -972,24 +984,142 @@ def view_pairs(repo, fetch: bool = True, memo: dict | None = None) -> list[tuple
         elif has_origin(repo):
             run(repo, "fetch", "-q", "origin", f"+{REF}:{TRACK}")
     refs = [REF, TRACK] + [f"{PEERS}{p}/coord" for p in peers(repo)]
-    out = run(repo, "for-each-ref", "--format=%(refname) %(objectname)", REF, TRACK, PEERS).stdout.decode()
-    heads = dict(line.split(" ", 1) for line in out.splitlines() if " " in line)
+    out = run(repo, "for-each-ref", "--format=%(refname) %(objectname) %(committerdate:unix)", REF, TRACK,
+              PEERS).stdout.decode()
+    heads, dates = {}, {}
+    for line in out.splitlines():
+        parts = line.split(" ")
+        if len(parts) == 3:
+            heads[parts[0]] = parts[1]
+            dates[parts[1]] = int(parts[2]) if parts[2].isdigit() else 0
     memo = {} if memo is None else memo
-    for ref in set(memo) - set(refs):
-        del memo[ref]
+    # Only the coords no other one contains: one merged into another (60 of Erdős #902's 95) has nothing to show
+    # that the other hasn't, short of what the other removed on purpose (superseded saves). Read in full: the newest
+    # of them; of each other one, what it holds that the newest doesn't, kept on disk (_ViewCache): every coord
+    # listed whole, 57,000 files each, the viewer of Erdős #902 took 55 s to start.
+    commits = sorted({heads[r] for r in refs if heads.get(r)})
+    shown = _independent(repo, commits, memo)
+    base = max(shown, key=lambda c: (dates.get(c, 0), c)) if shown else None
+    want = sorted(shown - {base})
+    for key in set(memo) - {_INDEPENDENT, _BASE, *want}:
+        del memo[key]
+    if base is not None and memo.get(_BASE, (None,))[0] != base:
+        memo[_BASE] = (base, dict(read_pairs(repo, base)))
+    new = [c for c in want if c not in memo]
+    if new:
+        cache = _ViewCache(repo)
+        for c, blobs in cache.extras(new, base).items():
+            memo[c] = dict(blob_pairs(repo, blobs))
     seen, blobs = {}, set()
-    for ref in refs:
-        head = heads.get(ref)
-        if not head:
-            memo.pop(ref, None)
+    for key in [_BASE, *want]:
+        held = memo.get(key)
+        if held is None:
             continue
-        if memo.get(ref, (None,))[0] != head:
-            memo[ref] = (head, dict(read_pairs(repo, head)))
-        held = memo[ref][1]
+        held = held[1] if key == _BASE else held
         for blob in held.keys() - blobs:  # most coords hold the same events: only the ones not seen yet
             seen.setdefault(held[blob].get("id"), (blob, held[blob]))
         blobs |= held.keys()
     return list(seen.values())
+
+
+_INDEPENDENT, _BASE = " independent", " base"  # memo's keys besides commits: the independent coords, the newest
+
+
+def _independent(repo, commits: list[str], memo: dict) -> set[str]:
+    """The commits no other one of them contains (git merge-base --independent), in one git call, kept in memo
+    until the commits change."""
+    key = tuple(commits)
+    kept = memo.get(_INDEPENDENT)
+    if kept is not None and kept[0] == key:
+        return kept[1]
+    found = set(commits)
+    if 1 < len(commits) <= 400:  # a command line holds 400 commits on any system
+        p = run(repo, "merge-base", "--independent", *commits)
+        if p.returncode == 0 and p.stdout.strip():
+            found = set(p.stdout.decode().split()) & found
+    memo[_INDEPENDENT] = (key, found)
+    return found
+
+
+def tree_files(repo, commits: list[str]) -> dict[str, dict[str, str]]:
+    """{commit: {file name: blob}} of the log of each commit, flat or sharded, read in one or two git calls (git
+    cat-file --batch on the trees, the shards they share read once) instead of one `ls-tree -r` each."""
+    def batch(names: list[str]) -> dict[str, bytes]:
+        data = git(repo, "cat-file", "--batch", input=("\n".join(names) + "\n").encode(), binary=True)
+        got, pos = {}, 0
+        for name in names:
+            nl = data.index(b"\n", pos)
+            head = data[pos:nl].split()
+            if len(head) < 3 or head[1] != b"tree":  # missing, or not a tree
+                pos = nl + 1 + (int(head[2]) + 1 if len(head) == 3 else 0)
+                continue
+            size = int(head[2])
+            got[name] = data[nl + 1:nl + 1 + size]
+            pos = nl + 1 + size + 1
+        return got
+
+    def entries(raw: bytes, width: int):
+        pos = 0
+        while pos < len(raw):
+            sp, nul = raw.index(b" ", pos), raw.index(b"\0", pos)
+            yield raw[pos:sp], raw[sp + 1:nul].decode("utf-8", "replace"), raw[nul + 1:nul + 1 + width].hex()
+            pos = nul + 1 + width
+
+    if not commits:
+        return {}
+    width = 32 if len(commits[0]) == 64 else 20
+    trees = batch([f"{c}:events" for c in commits])
+    out, shards = {}, {}
+    for c in commits:
+        files = out.setdefault(c, {})
+        for mode, name, sha in entries(trees.get(f"{c}:events", b""), width):
+            if mode == b"40000":
+                shards.setdefault(sha, []).append(c)
+            else:
+                files[name] = sha
+    if shards:
+        for sha, raw in batch(sorted(shards)).items():
+            listed = {name: blob for mode, name, blob in entries(raw, width) if mode != b"40000"}
+            for c in shards[sha]:
+                out[c].update(listed)
+    return out
+
+
+VIEW_CACHE = "legion-view.cache"
+
+
+class _ViewCache:
+    """For each coord commit the viewer read besides the newest one: the blobs it held that the newest didn't (a
+    few, usually: most of a peer's log is everyone's), kept in the repository's .git. What the newest held, the
+    coords that come after it hold too, short of what they removed on purpose (superseded saves)."""
+
+    MOST = 2000  # commits remembered
+
+    def __init__(self, repo):
+        self.path, self.repo = common_dir(repo) / VIEW_CACHE, repo
+        try:
+            self.data = pickle.loads(self.path.read_bytes())
+            if not isinstance(self.data, dict):
+                self.data = {}
+        except (OSError, pickle.PickleError, EOFError, ValueError, TypeError, AttributeError, ImportError):
+            self.data = {}
+
+    def extras(self, commits: list[str], base: str) -> dict[str, list[str]]:
+        missing = [c for c in commits if c not in self.data]
+        if missing:
+            listed = tree_files(self.repo, [base, *missing])
+            mine = set(listed.get(base, {}).values())
+            for c in missing:
+                self.data[c] = sorted(set(listed.get(c, {}).values()) - mine)
+            while len(self.data) > self.MOST:
+                self.data.pop(next(iter(self.data)))
+            tmp = self.path.with_name(f"{VIEW_CACHE}.{os.getpid()}.tmp")
+            try:
+                tmp.write_bytes(pickle.dumps(self.data, protocol=pickle.HIGHEST_PROTOCOL))
+                os.replace(tmp, self.path)
+            except OSError:
+                tmp.unlink(missing_ok=True)
+        return {c: self.data[c] for c in commits}
 
 
 def remote_events(repo) -> list[dict]:

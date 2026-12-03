@@ -353,7 +353,7 @@ def map_data(st: S.State, t: S.Task, now: float) -> dict:
                        piece_id=piece.id)
             row["worker"], row["worker_agent"] = who(piece)
             # What was done on it, whoever holds it now: a line let go of with work saved isn't one nobody touched.
-            saves, tried = st.saved.get(piece.id, []), [a for a in st.attempts if a.get("task") == piece.id]
+            saves, tried = st.saved.get(piece.id, []), st.attempts_on(piece.id)
             took = {c.name: c.ts for c in st.claims.get(piece.id, ())}
             row["hands"] = sorted(set(took) | {w["name"] for w in saves})
             row["saves"] = [{"name": w["name"], "agent": agent(w["author"]), "notes": w["notes"][:600], "ts": w["ts"]}
