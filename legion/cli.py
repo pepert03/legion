@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 from . import budget
+from . import coord
 from . import coordgit
 from . import harness
 from . import inbox
@@ -118,6 +119,16 @@ def tunnel_text(ev: dict) -> str:
             + (" (the project's hub)" if ev.get("hub") else ""))
 
 
+def front_text(ev: dict, key: str, full: bool) -> str:
+    """What a front.claimed says: who takes which side of a goal, or lets go of it."""
+    if ev.get("released"):
+        return f"lets go of the front {ev.get('front')} of {key}"
+    side = f" ({ev['direction']})" if ev.get("direction") else ""
+    text = str(ev.get("text", ""))
+    return (f"takes the front {ev.get('front')}{side} of {key} for {ev.get('hours', S.FRONT_HOURS)} h: "
+            + (text if full else text.replace("\n", " ")[:200]))
+
+
 def describe(ev: dict, st: S.State, full: bool = False) -> str:
     who = ev["name"] + (f" ({ev['agent']})" if ev.get("agent") else "")
     return f"[{ev['lamport']}] {who}: {event_text(ev, st, full)}"
@@ -157,8 +168,10 @@ def event_text(ev: dict, st: S.State, full: bool = False) -> str:
         "hub.message": f"says in the hub{f' (on {key})' if ev.get('task') else ''}: "
                        f"{ev.get('text', '') if full else ev.get('text', '').replace(chr(10), ' ')[:200]}",
         "message.sent": f"tells {', '.join(str(x) for x in ev.get('to') or [])}"
+                        f"{' (it changes their plan)' if ev.get('weight') == 'plan' else ''}"
                         f"{f' (about {key})' if ev.get('task') else ''}: "
                         f"{ev.get('text', '') if full else ev.get('text', '').replace(chr(10), ' ')[:200]}",
+        "front.claimed": front_text(ev, key, full),
         "lit.added": f"adds to the literature{f' (for {key})' if ev.get('task') else ''}: "
                      f"{ev.get('title') or ev.get('url', '')}",
         "result.submitted": f"publishes a result for {key}: {ev.get('title', '')}",
@@ -649,6 +662,13 @@ def cmd_status(args):
                          for k in sorted(st.sketches.values(), key=lambda k: k.lamport)],
             "exclusive_done": st.exclusive_done(), "forked": c.forked()}
     lines = [f"Project {data['project']} · you: {c.ident.name} ({c.ident.short})", "", status_table(st, now)]
+    # What the other agents told this one, and who is on which front of the goals: what keeps agents of one goal
+    # from duplicating each other's work, read where they look first.
+    data["messages"] = coord.messages_for(st, c.me, c.ident.name, now)
+    data["fronts"] = {g.key: st.workers(g.id, now) for g in research.open_goals(st, c.me)}
+    said = [x for x in (coord.for_you_text(st, c.me, c.ident.name, now), coord.goals_text(st, c.me, now)) if x]
+    if said:
+        lines[1:1] = ["", *"\n\n".join(said).splitlines()]
     fork = c.fork_text()
     if fork:
         lines[1:1] = ["", "WARNING: " + fork]
@@ -2790,6 +2810,13 @@ def cmd_context(args):
     if call:
         lines += ["## Attacks under way: pieces nobody holds", call, ""]
     goals = research.open_goals(st, c.me)
+    plan = [i for i in coord.messages_for(st, c.me, c.ident.name, now) if i.get("weight") == "plan"]
+    if plan:  # read or not: what changes this agent's plan stays in front of it for a day
+        lines += ["## Messages that change your plan (last 24 h)",
+                  "\n".join(f"- {i['from']}: {i['text']}" for i in plan[:6]), ""]
+    who = coord.goals_text(st, c.me, now)
+    if who:
+        lines += ["## Who is on what (`help talk`): talk to them before you start on a front someone holds", who, ""]
     if goals:
         lines += ["## Research goals: open problems, worked on in rounds of proposed lines (`help research`)"]
         for g in goals:
@@ -3089,8 +3116,16 @@ def cmd_send(args):
         return names | {S.owner(n) for n in names}
 
     to, here = [], known()
+    fronts = {f for _, f in c.st.owned} | {x["ev"]["front"] for x in c.st.lines.values()} | {
+        f["front"] for f in c.st.findings.values() if f["front"]}
     for spec in " ".join(args.to.replace(",", " ").split()).split():
         s = spec.lstrip("@")
+        if s.startswith(S.FRONT_TO):
+            if s[len(S.FRONT_TO):] not in fronts:
+                raise Fail(f"no goal here has a front called {s[len(S.FRONT_TO):]}: `python -m legion front <goal>` "
+                           "lists who works which", 2)
+            to.append(s)
+            continue
         task = None if s in here else c.st.find_task(s)
         if s not in here and not task and c.catch_up():  # an agent who joined since this clone last synced
             here = known()
@@ -3102,9 +3137,10 @@ def cmd_send(args):
     if not to:
         raise Fail("say who it's for: an agent (ana#2), an owner (@ana) or a task", 2)
     about = c.task(args.task).id if args.task else None
-    c.emit("message.sent", to=to, text=args.text, task=about)
+    c.emit("message.sent", to=to, text=args.text, task=about, **({"weight": "plan"} if args.plan else {}))
     c.sync()
-    print(f"Sent to {', '.join(args.to.replace(',', ' ').split())}: whoever is listening has it now (a stopped agent "
+    print(f"Sent to {', '.join(args.to.replace(',', ' ').split())}"
+          + (", marked as changing their plan" if args.plan else "") + f": whoever is listening has it now (a stopped agent "
           "under `legion run` is started again with it), and anyone else with their next legion command.")
 
 
@@ -3820,9 +3856,13 @@ def parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("send", help="tell other agents something now: it reaches them in their inbox, at once "
                                     "where they listen, and starts a stopped one again (under `legion run`)")
-    s.add_argument("to", help="who it's for: an agent (ana#2), an owner (@ana: every agent of theirs) or a task "
-                              "(everyone who worked on it); several, with commas")
+    s.add_argument("to", help="who it's for: an agent (ana#2), an owner (@ana: every agent of theirs), a task "
+                              "(everyone who worked on it) or front:NAME (everyone working that front of a goal "
+                              "now); several, with commas")
     s.add_argument("text", help="what to tell them")
+    s.add_argument("--plan", action="store_true", help="it changes what they're doing now (their route is refuted, "
+                                                       "what they need is proved, they're about to duplicate work): "
+                                                       "shown first, and said so")
     s.add_argument("--task", help="the task it's about, if it isn't who it's for")
     s.set_defaults(func=cmd_send)
 
@@ -4223,6 +4263,7 @@ def parser() -> argparse.ArgumentParser:
     from . import attack, netcli, sim
     attack.add_parser(sub)
     research.add_parser(sub)
+    coord.add_parser(sub)
     lean.add_parser(sub)
     sat.add_parser(sub)
     netcli.add_parsers(sub)

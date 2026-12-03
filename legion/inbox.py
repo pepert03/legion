@@ -82,11 +82,13 @@ def line(st, item: dict, width: int | None = None) -> str:
     text = " ".join(str(item["text"]).split()) if width else str(item["text"]).strip()
     if width and len(text) > width:
         text = text[:width - 1] + "…"
-    return f"[{LABEL.get(item['kind'], item['kind'])}{where}] {item['from']}: {text}"
+    label = LABEL.get(item["kind"], item["kind"]) + (" · CHANGES YOUR PLAN" if item.get("weight") == "plan" else "")
+    return f"[{label}{where}] {item['from']}: {text}"
 
 
 def text(st, items: list[dict], width: int | None = None) -> str:
-    return "\n".join(line(st, i, width) for i in items)
+    """The items a line each, those that change the agent's plan first (see State.WEIGHTS)."""
+    return "\n".join(line(st, i, width) for i in sorted(items, key=lambda i: i.get("weight") != "plan"))
 
 
 WAKE = ("legion: this came for you while you were stopped:\n\n{items}\n\n"

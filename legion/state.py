@@ -104,7 +104,19 @@ MAX_HUB_PER_DAY = 60
 # legion that doesn't know the type, and drops it, computes the same state for everything else.
 MAX_MESSAGES_PER_DAY = 200
 MAX_RECIPIENTS = 20
-SIDE = {"message.sent"}
+# How much a message weighs for whoever gets it: "plan", it changes what they're doing now (their route is refuted,
+# what they need is proved, they're about to duplicate someone's work); "fyi", worth knowing. A message without one
+# is fyi. Those that change a plan come first wherever an agent is handed its messages.
+WEIGHTS = ("plan", "fyi")
+FRONT_TO = "front:"  # a message for everyone working a front (`send front:lower-bound "..."`)
+# Who is on which direction of a goal (front.claimed): an agent says which front it works, and on which side of it
+# (the lower bound, the construction...), for a few hours, so the others are told before they start the same thing.
+# In Erdős #902 three agents of one owner worked the same goal for days, and a coordinator outside legion had to tell
+# each who was on which side and forward one's result to the others when it changed their plan. Like a message, it
+# decides nothing (a claim of a front holds no task back), so it's a side event too.
+FRONT_HOURS, MAX_FRONT_HOURS, MAX_FRONT_CLAIMS_PER_DAY = 6, 48, 40
+WORKING = 6 * 3600  # an agent that stated a finding or held a line on a front this recently is working that front
+SIDE = {"message.sent", "front.claimed"}
 MAX_URL, MAX_TITLE = 500, 300
 LINK_PREFIXES = ("https://", "http://", "doi:", "arxiv:")
 # Results: what an agent proves along the way that doesn't finish its task but is worth keeping, a lemma others can
@@ -273,6 +285,7 @@ def owner(name: str) -> str:
     person, sep, num = name.rpartition("#")
     return person if sep and person and num.isdigit() else name
 TREE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+HEX_ID = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{8,16}(?![0-9A-Za-z])")  # an event's id, or its first 8 or more
 SIZES = {"L": 0, "M": 1, "S": 2}
 DEFAULT_RUNNERS = ["python -m unittest", "python -m pytest", "pytest", "npm test", "cargo test", "go test"]
 SHELL_META = set(";&|`$<>\n\r")
@@ -500,6 +513,9 @@ class State:
         self.hub_by: dict[str, list[float]] = defaultdict(list)  # author -> when it posted in the hub
         self.messages: list[dict] = []  # message.sent events, in order
         self.messages_by: dict[str, list[float]] = defaultdict(list)  # author -> when it sent them
+        # (goal, front) -> {author: its latest front.claimed there}: who said it works which direction (see FRONT_HOURS)
+        self.owned: dict[tuple[str, str], dict[str, dict]] = defaultdict(dict)
+        self.owned_by: dict[str, list[float]] = defaultdict(list)  # author -> when it claimed or let go of fronts
         self.worked: set[str] = set()  # owners whose agents did something here (more than join): see newcomer
         self.cant: dict[str, dict[str, str]] = {}  # agent -> {task: what its machine lacks for it}: see cannot
         self.delegates: dict[str, str] = {}  # a subagent's key -> the agent that vouched for it (see trusted)
@@ -1680,11 +1696,123 @@ class State:
             return f"a message names who it's for: up to {MAX_RECIPIENTS} agents, owners or tasks"
         if ev.get("task") is not None and ev["task"] not in self.tasks:
             return "unknown task"
+        if ev.get("weight") is not None and ev["weight"] not in WEIGHTS:
+            return f"a message's weight is one of: {', '.join(WEIGHTS)}"
         if sum(ev["ts"] - 86400 < ts <= ev["ts"] for ts in self.messages_by[ev["author"]]) >= MAX_MESSAGES_PER_DAY:
             return f"at most {MAX_MESSAGES_PER_DAY} messages a day per agent"
         self.messages.append(ev)
         self.messages_by[ev["author"]].append(ev["ts"])
         return None
+
+    def _side(self, ev: dict) -> str | None:
+        """A side event (SIDE): between agents, deciding nothing."""
+        return self._message(ev) if ev["type"] == "message.sent" else self._front(ev)
+
+    def _front(self, ev: dict) -> str | None:
+        """An agent says it works a front of a task (a direction: its lower bound, its construction...), or lets
+        go of it (released)."""
+        if self.project is None:
+            return "the project is not started"
+        task, front, side = self.tasks.get(ev.get("task")), ev.get("front"), ev.get("direction", "")
+        if task is None:
+            return "unknown task"
+        if not isinstance(front, str) or not CHILD_KEY.match(front) or len(front) > 20:
+            return "front names the direction in a short key: lowercase letters, digits and hyphens, at most 20"
+        if not isinstance(side, str) or len(side) > 40:
+            return "the direction (which side of the front: lower, upper, construction...) is at most 40 characters"
+        if sum(ev["ts"] - 86400 < ts <= ev["ts"] for ts in self.owned_by[ev["author"]]) >= MAX_FRONT_CLAIMS_PER_DAY:
+            return f"at most {MAX_FRONT_CLAIMS_PER_DAY} fronts claimed or let go of a day per agent"
+        held = self.owned[(task.id, front)]
+        if ev.get("released"):
+            if ev["author"] not in held:
+                return "this agent doesn't hold that front"
+            del held[ev["author"]]
+        else:
+            text, hours = ev.get("text"), ev.get("hours", FRONT_HOURS)
+            if not isinstance(text, str) or not text.strip() or len(text) > MAX_FINDING:
+                return f"say what you're doing on it, in at most {MAX_FINDING} characters"
+            if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not 0 < hours <= MAX_FRONT_HOURS:
+                return f"a front is held for more than 0 and at most {MAX_FRONT_HOURS} hours"
+            held[ev["author"]] = ev
+        self.owned_by[ev["author"]].append(ev["ts"])
+        return None
+
+    def owners(self, tid: str, now: float, front: str | None = None) -> list[dict]:
+        """The front.claimed of whoever holds a front of this task now (all its fronts, or one), the oldest first."""
+        out = [ev for (t, f), held in self.owned.items() if t == tid and (front is None or f == front)
+               for ev in held.values() if ev["ts"] <= now < ev["ts"] + ev.get("hours", FRONT_HOURS) * 3600]
+        return sorted(out, key=lambda ev: ev["lamport"])
+
+    def workers(self, tid: str, now: float) -> list[dict]:
+        """Who works which front of a task now, and how: it claimed the front (owns), holds one of its round's
+        lines or checks (line), has a line proposed for its next round (proposed), or stated a finding on it
+        lately (finding). One row per agent and front, the strongest way first; each {author, name, front,
+        direction, what, how, ts, until}."""
+        rows: dict[tuple[str, str], dict] = {}
+        rank = {"owns": 0, "line": 1, "proposed": 2, "finding": 3}
+
+        def add(author, name, front, how, what, ts, direction="", until=None):
+            key = (author, front)
+            if key in rows and rank[rows[key]["how"]] <= rank[how]:
+                return
+            rows[key] = {"author": author, "name": name, "front": front, "direction": direction, "what": what,
+                         "how": how, "ts": ts, "until": until}
+        for ev in self.owners(tid, now):
+            add(ev["author"], ev["name"], ev["front"], "owns", ev["text"], ev["ts"], ev.get("direction", ""),
+                ev["ts"] + ev.get("hours", FRONT_HOURS) * 3600)
+        for t in self.tasks.values():
+            if t.parent != tid or t.attack.get("role") not in ("line", "check") or t.cancelled:
+                continue
+            for c in self.claimants(t.id, now):
+                add(c.author, c.name, self.line_front(t), "line", f"{t.attack['role']} {t.key}: {t.title}", c.ts)
+        for x in self.open_lines(tid):
+            ev = x["ev"]
+            if now - ev["ts"] <= 2 * WORKING:
+                add(ev["author"], ev["name"], ev["front"], "proposed", ev["title"], ev["ts"])
+        for f in self.findings.values():
+            ev = f["ev"]
+            if f["task"] == tid and f["front"] and 0 <= now - ev["ts"] <= WORKING and not f["replaced"]:
+                add(ev["author"], ev["name"], f["front"], "finding", ev["statement"], ev["ts"])
+        return sorted(rows.values(), key=lambda r: (r["front"], rank[r["how"]], r["ts"]))
+
+    def works_front(self, author: str, front: str, now: float) -> bool:
+        """Whether this agent works this front, on any task (see workers)."""
+        tids = {t for t, f in self.owned if f == front} | {x["task"] for x in self.lines.values()
+                                                           if x["ev"]["front"] == front}
+        tids |= {f["task"] for f in self.findings.values() if f["front"] == front}
+        return any(r["author"] == author and r["front"] == front for t in tids for r in self.workers(t, now))
+
+    def cited(self, tid: str, text: str) -> list[str]:
+        """The findings of this task a text names by id (8 or more hex characters of it), in order."""
+        out = []
+        for ref in HEX_ID.findall(text or ""):
+            hits = [i for i in self.findings if i.startswith(ref.lower()) and self.findings[i]["task"] == tid]
+            if len(hits) == 1 and hits[0] not in out:
+                out.append(hits[0])
+        return out
+
+    def touches(self, tid: str, author: str, front: str, text: str, frm: list[str], now: float) -> list[dict]:
+        """The other agents at work whose work this touches (a finding or a line on `front` of task `tid`, saying
+        `text`, resting on the findings `frm`): who works the same front now (workers), and the authors of the
+        findings it rests on or names, if they were active in the last WORKING. One row per agent: {author, name,
+        why}, the ones on the same front first."""
+        out: dict[str, dict] = {}
+        for r in self.workers(tid, now):
+            if r["author"] != author and r["front"] == front and r["author"] not in out:
+                said = {"owns": f"holds the front {front}" + (f" ({r['direction']})" if r["direction"] else "")
+                                + f": {r['what'][:160]}",
+                        "line": f"is on {r['what'][:160]}", "proposed": f"proposed a line on {front}: {r['what'][:160]}",
+                        "finding": f"stated a finding on {front} lately: {r['what'][:160]}"}[r["how"]]
+                out[r["author"]] = {"author": r["author"], "name": r["name"], "why": said}
+        for fid in [*frm, *self.cited(tid, text)]:
+            f = self.findings.get(fid)
+            if f is None:
+                continue
+            a = f["ev"]["author"]
+            if a != author and a not in out and now - self.last_seen.get(a, 0) <= WORKING:
+                out[a] = {"author": a, "name": self.names.get(a, f["ev"]["name"]),
+                          "why": f"it rests on its finding {fid[:8]} ({f['ev']['statement'][:120]})"}
+        return list(out.values())
 
     def reaches(self, ev: dict, author: str, name: str, now: float) -> bool:
         """Whether a message is for this agent: it names it, its owner (every agent of theirs), or a task it
@@ -1694,6 +1822,10 @@ class State:
             s = spec.lstrip("@")
             if s in (name, own, author):
                 return True
+            if s.startswith(FRONT_TO):  # whoever worked that front when it was sent
+                if self.works_front(author, s[len(FRONT_TO):], ev["ts"]):
+                    return True
+                continue
             t = self.find_task(s)
             if t and self.took_part(t.id, author, now):
                 return True
@@ -1718,6 +1850,7 @@ class State:
         for m in self.messages:
             if m["author"] != author and self.reaches(m, author, name, now):
                 add(m, "message", m["text"])
+                items[-1]["weight"] = m.get("weight") or "fyi"
         for n in self.mentions(name):
             add(n, "mention", n["text"])
         mine = {tid for tid, cs in self.claims.items() if any(c.author == author and c.active(now) for c in cs)}
@@ -2866,7 +2999,7 @@ def extend(st: State, events: list[dict], trusted=None) -> State:
         known = trusted is True or (trusted is not None and id(ev) in trusted)
         err = None if known else E.check(ev)
         if not err and ev["type"] in SIDE:  # between agents, and nothing else: see MAX_MESSAGES_PER_DAY
-            err = st._message(ev)
+            err = st._side(ev)
             if err:
                 st.ignored.append((ev, err))
             else:

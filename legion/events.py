@@ -56,6 +56,7 @@ TYPES = {
     "integrator.renew",
     "integrator.release",
     "message.sent",
+    "front.claimed",
     "goal.opened",
     "goal.barrier",
     "line.proposed",

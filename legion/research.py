@@ -636,6 +636,7 @@ def propose_text(st: S.State, t: S.Task, name: str, mine: int) -> str:
             + "Decide your line BEFORE you look at the proposals of others: they aren't shown to you until you "
             "have yours, because agents shown each other's ideas first converge on them.\n\n"
             + map_text(st, t, 7000) + "\n\n"
+            + _who(st, t)
             + next_text(st, t)
             + "A line is one agent's work for one session (about 80 steps) with a definite deliverable: something "
             "decided, proved, computed or refuted. Not \"explore X\". Say:\n"
@@ -659,6 +660,14 @@ def propose_text(st: S.State, t: S.Task, name: str, mine: int) -> str:
             "  --from     ids of the findings it builds on\n"
             f"`python -m legion line propose {t.key} --front F --method M --title \"...\" --file line.txt "
             "--moves \"...\" --learn \"...\"`\n")
+
+
+def _who(st: S.State, t: S.Task) -> str:
+    """Who is on which front of the goal now, for whoever is about to choose one: "" if nobody is."""
+    from . import coord
+    text = coord.who_text(st, t, "", time.time(), 12)
+    return (text + "\nA line on a front someone holds says how it differs from what they do, or waits for them.\n\n"
+            if text else "")
 
 
 def next_text(st: S.State, t: S.Task, most: int = 4) -> str:
@@ -1082,9 +1091,13 @@ def cmd_line(args):
                 **({"differs": args.differs.strip()} if args.differs else {}),
                 **({"escapes": args.escapes.strip()} if args.escapes else {}), **({"deep": True} if args.deep else {}),
                 **({"needs": args.needs} if args.needs else {}), **({"from": frm} if frm else {}))
+    from . import coord
+    warn = coord.overlap_text(c.st, t, c.me, args.front, now)
     made = launch_due(c, now)
     c.sync()
     others = [x for x in c.st.open_lines(t.id) if x["ev"]["author"] != c.me]
+    if warn:
+        print(warn)
     print(f"Line {ev['id'][:8]} proposed on {t.key}, front {args.front}."
           + ("" if made else " " + waiting_text(c.st, c.me, time.time()).strip())
           + (f"\nNow the others' ({len(others)}): `python -m legion line list {t.key}`, and back the ones you'd run."
@@ -1119,9 +1132,24 @@ def cmd_finding(args):
     ev = c.emit("finding.stated", task=t.id, statement=statement, status=args.status, kind=args.kind or "finding",
                 **{k: v for k, v in (("evidence", args.evidence), ("check", args.check), ("front", args.front),
                                      ("line", line), ("next", nxt)) if v}, **({"from": frm} if frm else {}))
+    # Whose work it touches: the agents on the same front now, and the authors of the findings it rests on. A
+    # result that changes another agent's plan reached it only when a coordinator outside legion forwarded it.
+    f, now = c.st.findings.get(ev["id"]), time.time()
+    rows = c.st.touches(t.id, c.me, f["front"] if f else "", f"{statement} {args.evidence or ''} {nxt}",
+                        frm, now) if f else []
+    told = bool(rows) and getattr(args, "tell", False)
+    if told:
+        c.emit("message.sent", to=[r["name"] for r in rows][:S.MAX_RECIPIENTS], task=t.id,
+               text=_cut(f"finding {ev['id'][:8]} on {t.key} ({args.status}): {statement}"
+                         + (f" NEXT: {nxt}" if nxt else ""), 1900),
+               **({"weight": "plan"} if getattr(args, "plan", False) else {}))
     c.sync()
     print(f"Finding {ev['id'][:8]} is on the map of {t.key}, unchecked until an agent other than you judges it "
           f"(`python -m legion finding judge {ev['id'][:8]} confirmed --reason \"...\"`).")
+    from . import coord
+    said = coord.touch_text(c.st, t, c.me, rows, ev["id"], told)
+    if said:
+        print(said)
     if nxt and t.id in c.st.goals:
         print(f"Its next step is shown to whoever proposes a line on {t.key} until a line builds on it. You know it "
               f"best now: propose it yourself (`python -m legion line propose {t.key} --front F --method M --title "
@@ -1137,7 +1165,9 @@ def cmd_map(args):
     c = Ctx(sync=not args.no_sync)
     t = c.task(args.task)
     d = map_data(c.st, t, time.time())
-    out(args, d, map_text(c.st, t, 10**6)
+    from . import coord
+    who = coord.who_text(c.st, t, c.me, time.time())
+    out(args, d, map_text(c.st, t, 10**6) + (f"\n{who}" if who else "")
         + ("\n" + waiting_text(c.st, c.me, time.time()) if t.id in c.st.goals else ""))
     return 0
 
@@ -1243,6 +1273,9 @@ def add_parser(sub) -> None:
     s.add_argument("--from", dest="frm", nargs="*", help="findings it rests on")
     s.add_argument("--next", help="add: the next step it leaves open; shown to whoever proposes a line on the goal "
                                   "until a line builds on it (--from)")
+    s.add_argument("--tell", action="store_true", help="add: send it to the other agents at work whose front or "
+                                                       "findings it touches (it names them either way)")
+    s.add_argument("--plan", action="store_true", help="add, with --tell: it changes what they're doing")
     s.add_argument("--reason", help="judge: what you checked yourself and what you found")
     s.add_argument("--text")
     s.add_argument("--file")
