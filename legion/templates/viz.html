@@ -567,9 +567,42 @@ function drawTreeNode(n, ctx, scale) {
   }
   ctx.restore();
 }
-// Its ring in the layout: past the first levels the tree's long chains (fifty rounds, one after another) step out
-// less, or they would leave the rest of the graph a dot in the middle.
-const ringOf = (d) => 70 + 44 * Math.min(d, 3) + 10 * Math.max(0, d - 3);
+// Where each node belongs: the radial tree of what hangs from what, each task and goal a sector of its own, as
+// wide as what hangs from it, and each level a ring further out. The forces only pull towards it and keep the discs
+// apart. Left to the forces alone (charge, links and a pull to the node's ring), Erdős #902's 2,800 nodes, with
+// fifty rounds one after another, never untangled: branches crossed and the chains wound round the centre.
+function layoutTree() {
+  const goal = nodes.get(GOAL);
+  if (!goal) return;
+  const kids = new Map();
+  for (const n of nodes.values()) {
+    if (n.id === GOAL) continue;
+    const p = nodes.has(n.parent) && n.parent !== n.id ? n.parent : GOAL;
+    if (!kids.has(p)) kids.set(p, []);
+    kids.get(p).push(n);
+  }
+  const order = (n) => n.lamport ?? (n.ts ? n.ts * 1e3 : 0);
+  const seen = new Set();
+  const root = d3.hierarchy(goal, (n) => {
+    if (seen.has(n.id)) return null;  // a cycle in what hangs from what: cut it
+    seen.add(n.id);
+    return (kids.get(n.id) || []).filter((k) => !seen.has(k.id)).sort((a, b) => order(a) - order(b) || (a.id < b.id ? -1 : 1));
+  });
+  // Each level's ring: far enough out that what sits on it fits round it, a disc and a gap each.
+  const count = [];
+  root.each((h) => { count[h.depth] = (count[h.depth] || 0) + 1; });
+  const ring = [0];
+  for (let d = 1, r = 0; d < count.length; d++) {
+    r = Math.max(r + (d === 1 ? 110 : d <= 3 ? 60 : 22), (count[d] * 11) / (2 * Math.PI));
+    ring[d] = r;
+  }
+  d3.tree().size([2 * Math.PI, 1]).separation((a, b) => (a.parent === b.parent ? 1 : 2) / Math.max(1, a.depth))(root);
+  root.each((h) => {
+    const n = h.data, r = ring[h.depth] || 0;
+    n.tx = h.depth ? Math.cos(h.x - Math.PI / 2) * r : 0;
+    n.ty = h.depth ? Math.sin(h.x - Math.PI / 2) * r : 0;
+  });
+}
 
 function radius(n) {
   if (n.id === GOAL) return 17;
@@ -618,14 +651,10 @@ function applySnapshot(d) {
     Object.assign(n, t, { tree: true, children: 0 });
   }
   for (const id of [...nodes.keys()]) if (!want.has(id)) { nodes.delete(id); structural = true; }
-  // The new ones start on their ring, beside what they hang from (placed first: the shallower first). Started
-  // all in the middle, two thousand of them blew the layout apart for half a minute.
-  fresh.sort((a, b) => a.depth - b.depth);
-  for (const n of fresh) {
-    const p = nodes.get(n.parent) || goal, ring = ringOf(Math.max(n.depth, 0));
-    const ang = (p.x || p.y ? Math.atan2(p.y, p.x) : Math.random() * Math.PI * 2) + (Math.random() - 0.5) * 0.25;
-    n.x = Math.cos(ang) * ring; n.y = Math.sin(ang) * ring;
-  }
+  // The new ones start at their place in the tree. Started all in the middle, two thousand of them blew the layout
+  // apart for half a minute.
+  layoutTree();
+  for (const n of fresh) { n.x = (n.tx || 0) + (Math.random() - 0.5) * 4; n.y = (n.ty || 0) + (Math.random() - 0.5) * 4; }
 
   const cites = showTree && d.tree ? d.tree.cites : [];
   const sig = [...d.tasks.map((t) => `${t.id}<${nodes.get(t.id).parent || ""}<${t.deps.join(",")}`),
@@ -1626,10 +1655,13 @@ async function init() {
     // A dragged node is let go: tasks settle back into the layout, and the main node springs back to the centre.
     .onNodeDragEnd((n) => { n.fx = undefined; n.fy = undefined; Graph.d3ReheatSimulation(); })
     .onBackgroundClick((ev) => { const ag = pickAgent(ev); ag ? openPop("item", ag) : closePop(); });
-  Graph.d3Force("charge").strength((n) => (n.id === GOAL ? -380 : n.tree ? -10 : -85 - (n.children || 0) * 22)).distanceMax(400);
-  Graph.d3Force("link").distance((l) => (l.kind === "dep" ? 60 : l.kind === "cite" ? 70 : l.source.id === GOAL ? 64 : l.target.tree ? 16 : 30))
-    .strength((l) => (l.kind === "dep" ? 0.04 : l.kind === "cite" ? 0.01 : 0.6));
-  Graph.d3Force("radial", d3.forceRadial((n) => (n.id === GOAL ? 0 : ringOf(n.depth)), 0, 0).strength((n) => (n.tree ? 0.14 : 0.18)));
+  // Each node is pulled to its place in the radial tree (layoutTree); charge and links only nudge it, the links
+  // that aren't the tree's (dependencies, citations) hardly at all: they are drawn, not followed.
+  Graph.d3Force("charge").strength((n) => (n.id === GOAL ? -120 : n.tree ? -6 : -20)).distanceMax(60);
+  Graph.d3Force("link").distance((l) => Math.max(12, Math.hypot((l.target.tx || 0) - (l.source.tx || 0), (l.target.ty || 0) - (l.source.ty || 0))))
+    .strength((l) => (l.kind === "tree" ? 0.08 : 0));
+  Graph.d3Force("x", d3.forceX((n) => n.tx || 0).strength(0.3));
+  Graph.d3Force("y", d3.forceY((n) => n.ty || 0).strength(0.3));
   Graph.d3Force("collide", d3.forceCollide((n) => radius(n) + (n.tree ? 2.5 : 7)));
   Graph.d3Force("center", null);
   // The main node always comes back to the centre: a spring, not a pin, so dragging it away is undone smoothly.
