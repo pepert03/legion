@@ -760,6 +760,42 @@ def test_a_theorem_proved_in_lean_in_a_rounds_folder_is_handed_out_to_land_befor
     assert not R.unlanded(log.state())                                   # landed
 
 
+def test_a_theorem_main_already_has_as_a_module_is_not_handed_out_to_land(tmp_path):
+    """In Erdős #902 the c = 4/7 proof went into main as a module of its own with the patch that closed its goal, not
+    as a result, and for twelve days every agent of the goal was handed its landing, which would have copied it twice."""
+    import subprocess
+    log, tid = goal()
+    log.add(BOSS, "project.policy", results_dir="Results", results_check="lake build {module}")
+    line = round_of(log, tid, "lean", 1)
+    f = log.add(CEL, "finding.stated", task=tid, line=line, cid="T", statement="theorem f_ge_52 : 52 <= f 4",
+                status="proved", kind="theorem", evidence="Lean 4, research/attacks/r1/lean-x/FFiftyTwo.lean")
+    log.add(BEA, "finding.judged", task=tid, finding=f["id"], verdict="confirmed", reason="compiled it")
+    st = log.state()
+    repo = tmp_path / "clone"
+    repo.mkdir()
+    git = lambda *a: subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+    git("init", "-q")
+    git("config", "user.email", "t@t")
+    git("config", "user.name", "t")
+    (repo / "README").write_text("x")
+    git("add", "README")
+    git("commit", "-q", "-m", "init")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    me = types.SimpleNamespace(st=st, me=CEL.author, repo=repo)
+    assert R.land_for(me, 1060.0)["ev"]["id"] == f["id"]                  # main hasn't got it: handed out
+    (repo / "Erdos" / "attacks").mkdir(parents=True)
+    (repo / "Erdos" / "attacks" / "FFiftyTwo.lean").write_text("-- a round's copy")
+    git("add", "-A")
+    git("commit", "-q", "-m", "a round's folder")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    assert R.land_for(me, 1060.0)["ev"]["id"] == f["id"]                  # a round's folder doesn't count
+    (repo / "Erdos" / "FFiftyTwo.lean").write_text("theorem f_ge_52 : 52 <= f 4 := sorry")
+    git("add", "-A")
+    git("commit", "-q", "-m", "the goal's module")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    assert R.land_for(me, 1060.0) is None                                 # main has it as a module: nothing to land
+
+
 def test_claim_hands_a_deep_line_before_the_checks_and_lines_around_narrow_ones():
     from legion.cli import claim_rank
     st = types.SimpleNamespace(attempts_by=lambda tid, me: 0,
