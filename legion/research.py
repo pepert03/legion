@@ -557,10 +557,32 @@ def _land_marks(c: Ctx) -> dict:
         return {}
 
 
+def in_main(c: Ctx, names: set[str]) -> set[str]:
+    """Which of these .lean file names main already has outside the rounds' folders. A theorem can reach main as a
+    module of its own, with the patch that closed its goal, rather than as a result: in Erdős #902 the c = 4/7 proof
+    went in as Erdos902/LowerConstant/BeyondNineSixteenths.lean on 25 Nov, and for twelve days every agent of the goal
+    was handed its landing on every claim, which would only have copied its declarations twice."""
+    from . import coordgit
+    if not names:
+        return set()
+    try:
+        p = coordgit.run(c.repo, "ls-tree", "-r", "--name-only", coordgit.base_ref(c.repo))
+    except (coordgit.GitError, OSError):
+        return set()
+    if p.returncode:
+        return set()
+    return {name for path in p.stdout.decode("utf-8", "replace").splitlines() if "/attacks/" not in path
+            and (name := path.rsplit("/", 1)[-1]) in names}
+
+
 def land_for(c: Ctx, now: float) -> dict | None:
     """The landing claim hands this agent before any task (see LAND_WAIT), or None."""
     marks = _land_marks(c)
-    for f in unlanded(c.st):
+    todo = unlanded(c.st)
+    there = in_main(c, {lean_paths(f)[0].rsplit("/", 1)[-1] for f in todo})
+    for f in todo:
+        if lean_paths(f)[0].rsplit("/", 1)[-1] in there:
+            continue
         last = marks.get(f["ev"]["id"])
         if last is not None and now - float(last) < LAND_AGAIN or not c.st.took_part(f["task"], c.me, now):
             continue
