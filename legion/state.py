@@ -780,19 +780,18 @@ class State:
                     self._tally(other, now)
         return None
 
-    def forked(self, me: str, now: float) -> dict | None:
-        """Whether main, as the others move it, has gone on without this record (see FORK_LINKS): None, or how
-        (the verdicts in a row, who published them, the main they reached). Only verdicts of other owners count,
-        in a row from one founder's agent or from two owners at least: one agent's own fork, whose verdicts
-        reach the others stale, doesn't make the others think they're the ones off."""
-        mine = owner(self.names.get(me, ""))
+    def _stale_run(self, now: float, skip: str | None = None) -> list[dict]:
+        """The longest run of accepts this record ignored as stale in the last FORK_WINDOW, each built on the main
+        the one before reached, newest first (none under FORK_LINKS of them, or when neither a founder's agent
+        nor two owners signed it). `skip`: an owner whose verdicts don't count."""
         founders = {owner(self.names.get(a, "")) for a in self.integrators}
         stale = {}
         for ev, err in self.ignored:
-            if err == STALE_BASE and ev.get("merge_commit") and now - ev["ts"] < FORK_WINDOW                     and owner(ev.get("name", "")) != mine:
+            if (err == STALE_BASE and ev.get("merge_commit") and now - ev["ts"] < FORK_WINDOW
+                    and owner(ev.get("name", "")) != skip):
                 stale.setdefault(ev["merge_commit"], ev)
         if len(stale) < FORK_LINKS:
-            return None
+            return []
         # The longest run of them in a row: each built on the main the one before reached.
         depth: dict[str, int] = {}
 
@@ -808,24 +807,68 @@ class State:
             mc = stale[mc].get("base")
         owners = {owner(ev.get("name", "")) for ev in chain}
         if len(chain) < FORK_LINKS or not (owners & founders or len(owners) >= 2):
+            return []
+        return chain
+
+    def _mains(self) -> set:
+        """Every main this record has had."""
+        return {ev.get("merge_commit") or ev.get("commit") for ev in self.events
+                if ev["type"] in FINALIZE or ev["type"] == "main.updated"}
+
+    def _joined(self, mine: str, since: float) -> bool:
+        """Whether another owner moved this record's main after `since`: its main is theirs too."""
+        return any(ev["type"] in FINALIZE and ev.get("merge_commit") and owner(ev.get("name", "")) != mine
+                   and ev["ts"] > since for ev in self.events)
+
+    def _run_told(self, chain: list[dict]) -> dict:
+        return {"links": len(chain), "since": min(ev["ts"] for ev in chain), "newest": max(ev["ts"] for ev in chain),
+                "by": sorted({ev.get("name", "?") for ev in chain}), "tip": chain[0]["merge_commit"],
+                "mine": self.main_tip}
+
+    def forked(self, me: str, now: float) -> dict | None:
+        """Whether main, as the others move it, has gone on without this record (see FORK_LINKS): None, or how
+        (the verdicts in a row, who published them, the main they reached). Only verdicts of other owners count,
+        in a row from one founder's agent or from two owners at least: one agent's own fork, whose verdicts
+        reach the others stale, doesn't make the others think they're the ones off."""
+        mine = owner(self.names.get(me, ""))
+        chain = self._stale_run(now, skip=mine)
+        if not chain:
             return None
         # Where they started from tells which side is off. A main this record had and then left (its own accepts
         # went on from there, theirs didn't reach it): this record's main is the odd one, and what it builds rests
-        # on merges only it has. A main this record never reached: it's behind, missing events (Ctx.ahead), and
+        # on merges only it has. A main this record never reached: it's behind, missing events (see behind), and
         # what it builds still merges on theirs. In Erdős #902 the verifier's record held accepts the others never
         # received for six hours; every other agent saw its verdicts stale, and its patches were checked all the same.
         root = chain[-1].get("base")
-        history = {ev.get("merge_commit") or ev.get("commit") for ev in self.events
-                   if ev["type"] in FINALIZE or ev["type"] == "main.updated"}
-        if root == self.main_tip or root not in history:
+        if root == self.main_tip or root not in self._mains():
             return None
-        newest = max(ev["ts"] for ev in chain)
-        taken = [ev for ev in self.events if ev["type"] in FINALIZE and ev.get("merge_commit")
-                 and owner(ev.get("name", "")) != mine and ev["ts"] > newest]
-        if taken:  # the others' main reached this record since: whatever split off then has healed
+        told = self._run_told(chain)
+        # Another owner moved this record's main since their run began: its main is not its alone, and whatever
+        # split off is theirs to mend, or has healed. Counted from the run's newest verdict, as it was, a
+        # verifier that came back from an old copy and accepted on a main of hours before stopped every other
+        # record: each stale accept of the founder's agent was the newest again, none of them finalized, and so
+        # no one's accept ever came after it (Erdős #902, 24 Dec 2026).
+        if self._joined(mine, told["since"]):
             return None
-        return {"links": len(chain), "since": min(ev["ts"] for ev in chain), "newest": newest,
-                "by": sorted({ev.get("name", "?") for ev in chain}), "tip": head, "mine": self.main_tip}
+        return told
+
+    def behind(self, me: str, now: float) -> dict | None:
+        """Whether this record lacks events main was built on, a hole in its log: None, or how (as forked). The
+        verdicts in a row it ignored, of a founder's agent or two owners, start from a main it never had, and no
+        other owner moved its own main since they began. Its own owner's verdicts count: a node brought back from
+        an old copy of its clone finds the accepts it signed later stale. What it accepts meanwhile rests on a
+        main the others left: in Erdős #902 the verifier, started from a clone days old (its cache hadn't been
+        saved since), accepted on the main of four hours before while the events since were still coming, and
+        again on each main it reached on the way; a clone's record of that day and a half holds sixteen tips of main."""
+        mine = owner(self.names.get(me, ""))
+        chain = self._stale_run(now)
+        if not chain:
+            return None
+        root = chain[-1].get("base")
+        if not root or root == self.main_tip or root in self._mains():
+            return None
+        told = self._run_told(chain)
+        return None if self._joined(mine, told["since"]) else told
 
     def cooling(self, author: str, now: float) -> set[str]:
         """The tasks this agent let go of in the last COOLDOWN, released or reported failing: claim doesn't hand

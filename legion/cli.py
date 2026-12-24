@@ -647,6 +647,10 @@ def cmd_task(args):
 
 def cmd_status(args):
     c = Ctx(sync=not args.no_sync)
+    if not args.no_sync and (c.forked() or c.behind()):
+        # Where an agent looks first: what its record lacks is taken now (at most every transport.MEND_EVERY),
+        # and what it reads below is the record with it.
+        c.mend(lambda line: print(line, file=sys.stderr))
     now = time.time()
     st = c.st
     data = {"me": {"name": c.ident.name, "author": c.me}, "integrator": c.me in st.integrators,
@@ -660,7 +664,7 @@ def cmd_status(args):
                           "verdict": k.verdict, "outcome": k.outcome, "reason": k.reason,
                           "children": [st.tasks[c].key for c in k.child_ids]}
                          for k in sorted(st.sketches.values(), key=lambda k: k.lamport)],
-            "exclusive_done": st.exclusive_done(), "forked": c.forked()}
+            "exclusive_done": st.exclusive_done(), "forked": c.forked(), "behind": c.behind()}
     lines = [f"Project {data['project']} · you: {c.ident.name} ({c.ident.short})", "", status_table(st, now)]
     # What the other agents told this one, and who is on which front of the goals: what keeps agents of one goal
     # from duplicating each other's work, read where they look first.
@@ -669,7 +673,7 @@ def cmd_status(args):
     said = [x for x in (coord.for_you_text(st, c.me, c.ident.name, now), coord.goals_text(st, c.me, now)) if x]
     if said:
         lines[1:1] = ["", *"\n\n".join(said).splitlines()]
-    fork = c.fork_text()
+    fork = c.fork_text() or c.behind_text()
     if fork:
         lines[1:1] = ["", "WARNING: " + fork]
     if data["patches"]:

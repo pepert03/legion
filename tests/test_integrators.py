@@ -206,3 +206,84 @@ def test_a_fork_heals_once_the_others_main_reaches_the_record():
     assert log.state().forked(E5.author, 1100.0)
     log.add(A, "patch.accepted", ts=1050.0, patch=patches[6], merge_commit="a6", base="e1")  # on E's main again
     assert log.state().forked(E5.author, 1100.0) is None
+
+
+def test_a_founders_agent_alone_on_an_old_main_doesnt_stop_a_record_another_owner_builds_on():
+    """The founder's agent, back from an old copy of its clone, accepts five in a row from m0 while E's e1 is
+    main here. E went on accepting on it since: this record's main is E's too, and it isn't the one that's off.
+    Counted from the newest stale verdict, no accept ever came after it once every record stopped accepting."""
+    log, E5, patches = fork_project()
+    log.add(E5, "patch.accepted", ts=1000.0, patch=patches[0], merge_commit="e1", base="m0")
+    base = "m0"
+    for i in range(1, 6):
+        log.add(A, "patch.accepted", ts=1000.0 + i, patch=patches[i], merge_commit=f"a{i}", base=base)
+        base = f"a{i}"
+    assert log.state().forked(AGENT.author, 1100.0)  # no one but E on e1 since, and E was first: off
+    log.add(E5, "patch.accepted", ts=1003.0, patch=patches[6], merge_commit="e2", base="e1")
+    st = log.state()
+    assert st.main_tip == "e2" and st.forked(AGENT.author, 1100.0) is None
+    assert st.forked(E5.author, 1100.0)  # for E its own accepts say nothing: no one else built on its main
+
+
+def test_a_record_with_a_hole_in_its_log_knows_it_is_behind():
+    log, E5, patches = fork_project()
+    # The founder built on e1, which this record never received.
+    base = "e1"
+    for i in range(1, 6):
+        log.add(A, "patch.accepted", ts=1000.0 + i, patch=patches[i], merge_commit=f"a{i}", base=base)
+        base = f"a{i}"
+    st = log.state()
+    b = st.behind(AGENT.author, 1100.0)
+    assert st.main_tip == "m0" and st.forked(AGENT.author, 1100.0) is None
+    assert b and b["links"] == 5 and b["tip"] == "a5" and b["mine"] == "m0" and b["by"] == ["integrator#1"]
+    assert st.behind(AGENT.author, 1000.0 + S.FORK_WINDOW + 10) is None  # long ago: not now
+    # Its own verdicts count: the founder's node, back from an old copy, finds what it signed later stale.
+    assert st.behind(A.author, 1100.0) and st.forked(A.author, 1100.0) is None
+    # Another owner moved this record's main since: it isn't this record alone that lacks e1.
+    log.add(E5, "patch.accepted", ts=1003.0, patch=patches[6], merge_commit="x1", base="m0")
+    assert log.state().main_tip == "x1" and log.state().behind(AGENT.author, 1100.0) is None
+    # With the event it lacked, nothing is stale: neither behind nor off.
+    whole, E5, patches = fork_project()
+    whole.add(E5, "patch.accepted", ts=1000.0, patch=patches[0], merge_commit="e1", base="m0")
+    base = "e1"
+    for i in range(1, 6):
+        whole.add(A, "patch.accepted", ts=1000.0 + i, patch=patches[i], merge_commit=f"a{i}", base=base)
+        base = f"a{i}"
+    st = whole.state()
+    assert st.main_tip == "a5" and st.behind(AGENT.author, 1100.0) is None and st.forked(AGENT.author, 1100.0) is None
+    # One agent that isn't a founder's, five in a row on a main no one has: not enough to say so.
+    lone, E5, patches = fork_project()
+    base = "e1"
+    for i in range(1, 6):
+        lone.add(E5, "patch.accepted", ts=1000.0 + i, patch=patches[i], merge_commit=f"e{i + 1}", base=base)
+        base = f"e{i + 1}"
+    st = lone.state()
+    st.integrators.discard(E5.author)
+    assert st.behind(AGENT.author, 1100.0) is None
+
+
+def test_a_record_behind_finalizes_nothing_and_first_takes_what_the_relays_hold():
+    import types
+    from legion import integrator
+    said, asked = [], []
+    how = {"links": 5, "by": ["integrator#1"], "tip": "a5", "mine": "m0", "since": 1001.0, "newest": 1005.0}
+    c = types.SimpleNamespace(st=types.SimpleNamespace(policy={"mode": "open"}, trusted=lambda a: True),
+                              me="ed25519:aa", reload=lambda: None, ahead=lambda: set(), forked=lambda: None,
+                              behind=lambda: how, mend=lambda log: asked.append(1) and False)
+    assert integrator.finalize(c, log=said.append) == 0
+    assert asked == [1] and "missing events" in said[0] and "integrator#1" in said[0]
+
+
+def test_a_record_thats_off_reads_the_relays_copies_of_the_log_now_but_not_at_every_command(tmp_path, monkeypatch):
+    import types
+    from legion import ctx, live
+    reads, loads = [], []
+    monkeypatch.setattr(live, "enabled", lambda repo: True)
+    monkeypatch.setattr(live, "folder", lambda repo: tmp_path)
+    monkeypatch.setattr(live, "keep_whole", lambda repo, ident, log, force=False: reads.append(force) or 3)
+    c = types.SimpleNamespace(repo=tmp_path, ident=None, reload=lambda: loads.append(1))
+    assert ctx.Ctx.mend(c, print) is True and reads == [True] and loads == [1]
+    assert ctx.Ctx.mend(c, print) is False and reads == [True] and loads == [1]  # asked a moment ago
+    monkeypatch.setattr(live, "enabled", lambda repo: False)
+    (tmp_path / "mended-at").unlink()
+    assert ctx.Ctx.mend(c, print) is False and reads == [True]  # a clone that doesn't use the relays

@@ -396,6 +396,29 @@ def _sync(c) -> None:
                   "working with what you have locally", file=sys.stderr)
 
 
+MEND_EVERY = 600  # seconds between two tries of a record that's off or behind to take what it lacks
+
+
+def mend(repo, ident, log=print) -> bool:
+    """For a record that's off or behind (State.forked, State.behind): what the relays' copies of the log hold
+    that it lacks, now and not at the hour's turn (live.keep_whole), at most every MEND_EVERY. Whether any
+    event came."""
+    if not live.enabled(repo):
+        return False
+    mark = live.folder(repo) / "mended-at"
+    try:
+        if time.time() - float(mark.read_text(encoding="utf-8")) < MEND_EVERY:
+            return False
+    except (OSError, ValueError):
+        pass
+    try:
+        mark.write_text(str(time.time()), encoding="utf-8")
+        return bool(live.keep_whole(repo, ident, log, force=True))
+    except Exception as e:  # noqa: BLE001 (the network's trouble: the record stays as it was)
+        log(f"legion: couldn't read the relays' copies of the log: {e}")
+        return False
+
+
 def publish(c, wait: bool = False) -> bool:
     """With no sync process to push for it, the integrator pushes itself; any other command leaves the push
     to a process of its own (see radicle.kick_publish), and with something of its own to publish (`wait`)
