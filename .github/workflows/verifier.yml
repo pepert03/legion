@@ -127,9 +127,11 @@ jobs:
           key: legion-verifier-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: legion-verifier-
 
-      # A copy older than MAX_AGE seconds isn't caught up with: the clone and the storage go, and the run joins
-      # as a newcomer does, from the fullest log there is. Lean and Mathlib, built, stay.
-      - name: A copy too old starts over
+      # A copy older than MAX_AGE seconds isn't trusted at once: the run catches up for a cycle (the relays' copies
+      # of the log, what Radicle brings) before it verifies anything. It was thrown away at first, the run joining
+      # as a newcomer does: on 25 Dec 2026 Radicle's seeds reset every fetch of the whole project ("an I/O error
+      # occurred during the fetch handshake"), and run after run ended there, with nothing to verify from.
+      - name: A copy too old catches up before it verifies
         env:
           MAX_AGE: "21600"
         run: |
@@ -139,11 +141,8 @@ jobs:
           age=$(( $(date +%s) - saved ))
           if [ "$age" -le "$MAX_AGE" ]; then echo "the copy brought back is $(( age / 60 )) min old"; exit 0; fi
           if [ "$saved" -eq 0 ]; then old="has no date"; else old="is $(( age / 3600 )) h old"; fi
-          echo "::warning::the copy brought back $old: this run joins the project anew"
-          rm -rf "$HOME/lake-kept"
-          if [ -d "$CLONE/.lake" ]; then mv "$CLONE/.lake" "$HOME/lake-kept"; fi
-          rm -rf "$CLONE" "$HOME/.radicle/storage"
-          rm -f "$HOME"/.radicle/node/*.db*
+          echo "::warning::the copy brought back $old: this run catches up for a cycle before it verifies"
+          echo "OLD_COPY=1" >> "$GITHUB_ENV"
 
       - name: Radicle
         run: |
@@ -157,7 +156,14 @@ jobs:
             sleep 10
           done
           sleep 20  # a node that has just started is still finding the seeds
-          python -m legion radicle setup | tail -n 2
+          # While it connects to them the node answers nothing for a minute or more (`rad node status` timed out
+          # after 30s). A run that caught up with its clone never noticed; one that joined anew asked the node at
+          # once and ended there. It's waited for, here.
+          for i in $(seq 1 12); do
+            if python -m legion radicle setup > "$RUNNER_TEMP/radicle-setup" 2>&1; then break; fi
+            sleep 10
+          done
+          tail -n 2 "$RUNNER_TEMP/radicle-setup"
 
       - name: Join the project, or catch up with it
         id: join
@@ -168,8 +174,13 @@ jobs:
             # The storage is as old as its cache: bring this node's signed refs to where the seeds have them.
             python -m legion heal || true
           else
-            python -m legion join "$LEGION_PROJECT" "$CLONE" --identity "$LEGION_ID" --no-viz
-            if [ -d "$HOME/lake-kept" ] && [ ! -e "$CLONE/.lake" ]; then mv "$HOME/lake-kept" "$CLONE/.lake"; fi
+            for try in 1 2 3; do
+              if python -m legion join "$LEGION_PROJECT" "$CLONE" --identity "$LEGION_ID" --no-viz; then break; fi
+              if [ "$try" = 3 ]; then exit 1; fi
+              echo "::warning::joining the project failed (try $try of 3): again in a minute"
+              rm -rf "$CLONE"  # what a try that stopped halfway left of it: join wants the folder empty
+              sleep 60
+            done
           fi
           cd "$CLONE"
           # A runner has another address every run, and nobody connects to it: it doesn't announce one.
@@ -231,6 +242,7 @@ jobs:
 
           started, every = float(os.environ["STARTED"]), int(os.environ["EVERY"])
           until = int(os.environ["CYCLES_MINUTES"]) * 60
+          old = os.environ.get("OLD_COPY") == "1"  # the copy this run started from was hours behind
           cycle, total = 0, 0
 
 
@@ -261,28 +273,31 @@ jobs:
               # What the relays' copies of the log hold and this clone lacks, hourly, and as the run starts: only
               # newcomers read them before, and for weeks the verifier worked out another main than every clone
               # that joined.
-              fill(due=cycle > 1)
+              fill(due=cycle > (2 if old else 1))
               # A record whose main isn't the project's checks nothing: its verdicts would rest on a main the
               # others left. It reads the copies of the log again, and the next cycle looks again.
               wrong = off()
-              if wrong:
+              if wrong:  # (a dict that says how; the empty one below is a run that is still catching up)
                   print(f"this record's main ({str(wrong.get('mine'))[:8]}) isn't the project's: "
                         f"{wrong.get('links')} verdicts in a row by {', '.join(wrong.get('by') or [])} were built on "
                         f"another, and reached {str(wrong.get('tip'))[:8]}. Nothing is checked this cycle.", flush=True)
                   if cycle > 1:
                       fill(due=False)
+              if old and cycle == 1 and not wrong:
+                  wrong = {}  # not known to be off, and not checked on yet: a cycle for what it lacked to come
+                  print("the copy this run started from was hours behind: nothing is checked this cycle", flush=True)
               # Main's files whole on the relays, hourly when main moved: clones of relays alone rebuild main from
               # them when the chain of commits doesn't come whole (for a day three agents' clones couldn't). Not
               # a main that isn't the project's.
               try:
-                  if not wrong:
+                  if wrong is None:
                       q = subprocess.run([sys.executable, "-m", "legion", "relay", "snapshot", "--main", "--due"],
                                          capture_output=True, text=True, timeout=600)
                       if q.stdout.strip():
                           print(q.stdout[-500:], flush=True)
               except subprocess.TimeoutExpired:
                   print("relay snapshot --main ran over ten minutes", flush=True)
-              while not wrong and time.time() - t0 < every - 120:  # one cycle's checks end before the next starts
+              while wrong is None and time.time() - t0 < every - 120:  # one cycle's checks end before the next starts
                   p = subprocess.run([sys.executable, "-m", "legion", "verify", "--json", "--timeout", "1500"],
                                      capture_output=True, text=True)
                   last = {}
