@@ -1317,11 +1317,18 @@ def finalize(c: Ctx, log=print, keep_branches: bool = False, timeout: int = 600)
         log(f"legion: not finalizing: main, as trusted nodes publish it, has {len(ahead)} task(s) accepted that this "
             f"record hasn't received yet ({', '.join(sorted(ahead)[:3])}...). It waits for those events.")
         return 0
-    fork = c.forked()
+    fork, behind = c.forked(), c.behind()
+    if (fork or behind) and c.mend(log):  # what it lacked was on the relays all along: judged again with it
+        fork, behind = c.forked(), c.behind()
     if fork:
         # Its main isn't the others': what it accepted would be stale for them, and they for it.
         log(f"legion: not finalizing: main, as the others move it, has gone on without this record "
             f"({fork['links']} verdicts of {', '.join(fork['by'])} in a row, built on a main it lacks).")
+        return 0
+    if behind:
+        # Its log has a hole: the main it works out is one the others left, and an accept on it starts another.
+        log(f"legion: not finalizing: this record is missing events ({behind['links']} verdicts of "
+            f"{', '.join(behind['by'])} in a row, built on a main it never had). It waits for them.")
         return 0
     follow_main(c)
     finish_interrupted(c, log)

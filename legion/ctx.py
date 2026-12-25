@@ -119,6 +119,29 @@ class Ctx:
                 "status`; if this still shows, say so in the hub (`python -m legion chat \"...\"`) with that output, "
                 "and don't claim or submit until it's gone.")
 
+    def behind(self) -> dict | None:
+        """Whether this record lacks events main was built on (State.behind)."""
+        return self.st.behind(self.me, time.time())
+
+    def behind_text(self) -> str | None:
+        """What a record with a hole in its log tells its agent, or None."""
+        b = self.behind()
+        if not b:
+            return None
+        return (f"your record is missing events: {b['links']} verdicts in a row by {', '.join(b['by'])} were built "
+                f"on a main it never had (theirs reached {b['tip'][:8]}, yours is {(b['mine'] or '?')[:8]}). It "
+                "doesn't accept or reject anything until they come. `python -m legion relay fill` takes them from "
+                "the relays' copies of the log, and `python -m legion netsync` from the network; if this still "
+                "shows after both, say so in the hub (`python -m legion chat \"...\"`) with this output.")
+
+    def mend(self, log=print) -> bool:
+        """For a record that's off or behind: take what it lacks from where the transport can find it now
+        (transport.mend). Whether any event came, with the state read again."""
+        came = transport.mend(self.repo, self.ident, log)
+        if came:
+            self.reload()
+        return came
+
     strict = False  # the integrator sets it: a pass with a failed sync is retried, not run on stale state
 
     def sync(self) -> None:

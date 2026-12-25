@@ -110,21 +110,40 @@ jobs:
           print(f"verifying as {ident.name} ({ident.short})")
           EOF
 
-      # The project's clone, the node's storage and Lean are what takes minutes to get: kept between runs, a new
-      # copy four times a day.
-      - name: Cache slot
-        id: slot
-        run: echo "slot=$(date -u +%Y%m%d)-$(( $(date -u +%-H) / 6 ))" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/cache@v4
+      # The project's clone, the node's storage and Lean are what takes minutes to get: kept between runs, the
+      # copy of the run before. It's brought back here and saved by a step of this job (Save what the next run
+      # starts from), once the node has stopped. Saved after the job, with the node still writing, tar found files
+      # changed as it read them and the copy wasn't kept: from 23 Dec 2026 no run of Erdős #902's verifier saved
+      # one, each started from the same clone, a day and a half old by the end, and accepted patches on the main
+      # of hours before while the events since were still coming. A clone's record of that day and a half holds
+      # sixteen tips of main.
+      - uses: actions/cache/restore@v4
         with:
           path: |
             ~/.radicle/storage
             ~/.radicle/node/*.db*
             ~/project
             ~/.elan
-          key: legion-verifier-${{ steps.slot.outputs.slot }}
+          key: legion-verifier-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: legion-verifier-
+
+      # A copy older than MAX_AGE seconds isn't caught up with: the clone and the storage go, and the run joins
+      # as a newcomer does, from the fullest log there is. Lean and Mathlib, built, stay.
+      - name: A copy too old starts over
+        env:
+          MAX_AGE: "21600"
+        run: |
+          [ -d "$CLONE/.git" ] || exit 0
+          saved=$(cat "$CLONE/.git/legion-verifier-saved" 2>/dev/null || true)
+          case "$saved" in ''|*[!0-9]*) saved=0 ;; esac
+          age=$(( $(date +%s) - saved ))
+          if [ "$age" -le "$MAX_AGE" ]; then echo "the copy brought back is $(( age / 60 )) min old"; exit 0; fi
+          if [ "$saved" -eq 0 ]; then old="has no date"; else old="is $(( age / 3600 )) h old"; fi
+          echo "::warning::the copy brought back $old: this run joins the project anew"
+          rm -rf "$HOME/lake-kept"
+          if [ -d "$CLONE/.lake" ]; then mv "$CLONE/.lake" "$HOME/lake-kept"; fi
+          rm -rf "$CLONE" "$HOME/.radicle/storage"
+          rm -f "$HOME"/.radicle/node/*.db*
 
       - name: Radicle
         run: |
@@ -141,6 +160,7 @@ jobs:
           python -m legion radicle setup | tail -n 2
 
       - name: Join the project, or catch up with it
+        id: join
         run: |
           set -eu
           if [ -d "$CLONE/.git" ]; then
@@ -149,6 +169,7 @@ jobs:
             python -m legion heal || true
           else
             python -m legion join "$LEGION_PROJECT" "$CLONE" --identity "$LEGION_ID" --no-viz
+            if [ -d "$HOME/lake-kept" ] && [ ! -e "$CLONE/.lake" ]; then mv "$HOME/lake-kept" "$CLONE/.lake"; fi
           fi
           cd "$CLONE"
           # A runner has another address every run, and nobody connects to it: it doesn't announce one.
@@ -211,28 +232,57 @@ jobs:
           started, every = float(os.environ["STARTED"]), int(os.environ["EVERY"])
           until = int(os.environ["CYCLES_MINUTES"]) * 60
           cycle, total = 0, 0
-          while cycle == 0 or time.time() - started < until:  # always one cycle, however short the run asked for
-              cycle += 1
-              t0, done = time.time(), 0
-              # What the relays' copies of the log hold and this clone lacks, hourly: only newcomers read them
-              # before, and for weeks the verifier worked out another main than every clone that joined.
+
+
+          def fill(due):
               try:
-                  q = subprocess.run([sys.executable, "-m", "legion", "relay", "fill", "--due"], capture_output=True,
-                                     text=True, timeout=900)
+                  q = subprocess.run([sys.executable, "-m", "legion", "relay", "fill", *(["--due"] if due else [])],
+                                     capture_output=True, text=True, timeout=900)
                   if q.stdout.strip():
                       print(q.stdout[-1500:], flush=True)
               except subprocess.TimeoutExpired:
                   print("relay fill ran over fifteen minutes", flush=True)
-              # Main's files whole on the relays, hourly when main moved: clones of relays alone rebuild main from
-              # them when the chain of commits doesn't come whole (for a day three agents' clones couldn't).
+
+
+          def off():
+              """How this record's main isn't the project's (`legion status`: forked, behind), or None."""
               try:
-                  q = subprocess.run([sys.executable, "-m", "legion", "relay", "snapshot", "--main", "--due"],
-                                     capture_output=True, text=True, timeout=600)
-                  if q.stdout.strip():
-                      print(q.stdout[-500:], flush=True)
+                  q = subprocess.run([sys.executable, "-m", "legion", "status", "--json"], capture_output=True,
+                                     text=True, timeout=600)
+                  told = json.loads([line for line in q.stdout.splitlines() if line.startswith("{")][-1])
+              except (subprocess.TimeoutExpired, ValueError, IndexError):
+                  return None
+              return told.get("forked") or told.get("behind")
+
+
+          while cycle == 0 or time.time() - started < until:  # always one cycle, however short the run asked for
+              cycle += 1
+              t0, done, last = time.time(), 0, {}
+              # What the relays' copies of the log hold and this clone lacks, hourly, and as the run starts: only
+              # newcomers read them before, and for weeks the verifier worked out another main than every clone
+              # that joined.
+              fill(due=cycle > 1)
+              # A record whose main isn't the project's checks nothing: its verdicts would rest on a main the
+              # others left. It reads the copies of the log again, and the next cycle looks again.
+              wrong = off()
+              if wrong:
+                  print(f"this record's main ({str(wrong.get('mine'))[:8]}) isn't the project's: "
+                        f"{wrong.get('links')} verdicts in a row by {', '.join(wrong.get('by') or [])} were built on "
+                        f"another, and reached {str(wrong.get('tip'))[:8]}. Nothing is checked this cycle.", flush=True)
+                  if cycle > 1:
+                      fill(due=False)
+              # Main's files whole on the relays, hourly when main moved: clones of relays alone rebuild main from
+              # them when the chain of commits doesn't come whole (for a day three agents' clones couldn't). Not
+              # a main that isn't the project's.
+              try:
+                  if not wrong:
+                      q = subprocess.run([sys.executable, "-m", "legion", "relay", "snapshot", "--main", "--due"],
+                                         capture_output=True, text=True, timeout=600)
+                      if q.stdout.strip():
+                          print(q.stdout[-500:], flush=True)
               except subprocess.TimeoutExpired:
                   print("relay snapshot --main ran over ten minutes", flush=True)
-              while time.time() - t0 < every - 120:  # one cycle's checks end before the next starts
+              while not wrong and time.time() - t0 < every - 120:  # one cycle's checks end before the next starts
                   p = subprocess.run([sys.executable, "-m", "legion", "verify", "--json", "--timeout", "1500"],
                                      capture_output=True, text=True)
                   last = {}
@@ -278,6 +328,39 @@ jobs:
           cd "$CLONE" 2>/dev/null || exit 0
           python -m legion relay | tail -n 8 || true
           python -m legion log --no-sync | tail -n 6 || true
+
+      # Nothing writes while the copy is taken: not the node, nor a fetch a command left in the background.
+      - name: Stop the node
+        if: always() && steps.join.outcome == 'success'
+        run: |
+          export PATH="$HOME/.radicle/bin:$PATH"
+          pkill -f "legion netsync" || true
+          RAD_PASSPHRASE="" timeout 60 rad node stop || true
+          pkill -x radicle-node || true
+          sleep 5
+          date +%s > "$CLONE/.git/legion-verifier-saved"
+
+      - name: Save what the next run starts from
+        if: always() && steps.join.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.radicle/storage
+            ~/.radicle/node/*.db*
+            ~/project
+            ~/.elan
+          key: legion-verifier-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # One copy is what the next run takes, and each is gigabytes: the older ones go.
+      - name: Drop the older copies
+        if: always() && steps.join.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list --repo "$GITHUB_REPOSITORY" --key legion-verifier- --sort created_at --order desc \
+            --limit 100 --json id --jq '.[1:][].id' | while read -r id; do
+            gh cache delete "$id" --repo "$GITHUB_REPOSITORY" || true
+          done
 
       - name: Pace
         if: always()
